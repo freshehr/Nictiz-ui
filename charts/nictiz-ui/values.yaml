@@ -68,7 +68,7 @@ oidc:
   # or TLS exist.
   tokenUrl: http://keycloak:8080/auth/realms/freshehr/protocol/openid-connect/token
   # PUBLIC canonical issuer of the freshehr realm — lives on the health-stack
-  # host (e.g. https://nictiz.open-fhir.com/auth/realms/freshehr), NOT this
+  # host (e.g. https://freshehr.syntaric.com/auth/realms/freshehr), NOT this
   # chart's ingress.host. Required when auth.oauth2Proxy.enabled: the proxy's
   # OIDC discovery + the browser redirect both go through it, and tokens are
   # only valid for the issuer that minted them. No default on purpose — a wrong

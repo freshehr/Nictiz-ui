@@ -45,7 +45,7 @@ ingress:
 # `domain`), NOT this chart's ingress.host. The UI's oauth2-proxy fetches OIDC
 # discovery from it and sends the browser there to log in.
 oidc:
-  issuerUrl: https://nictiz.open-fhir.com/auth/realms/freshehr
+  issuerUrl: https://freshehr.syntaric.com/auth/realms/freshehr
 
 auth:
   # Fail closed: the BFF refuses anything that did not come through the ingress.

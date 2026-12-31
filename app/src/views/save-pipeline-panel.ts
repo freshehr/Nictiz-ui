@@ -19,6 +19,7 @@
 
 import { LitElement, html, nothing } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
+import { cdrName } from '../openehr/organisation';
 
 import {
   STEPS,
@@ -122,7 +123,7 @@ export class EpsSavePipeline extends LitElement {
                 ? this.savedDespiteFailure
                   ? 'The composition is stored in the CDR. Only the FHIR mapping below failed.'
                   : 'The pipeline stopped at the step below. Nothing further was attempted.'
-                : 'Committing to EHRbase and mapping to FHIR via openFHIR'}
+                : `Committing to ${cdrName()} and mapping to FHIR via openFHIR`}
             </p>
           </div>
 
@@ -143,7 +144,7 @@ export class EpsSavePipeline extends LitElement {
                 <li class="step ${state}" data-testid="step-${step.key}" data-state=${state}>
                   ${this.renderIcon(state)}
                   <div class="step-body">
-                    <div class="step-title">${step.title}</div>
+                    <div class="step-title">${typeof step.title === 'function' ? step.title() : step.title}</div>
                     ${state === 'pending'
                       ? nothing
                       : html`<div class="step-line">

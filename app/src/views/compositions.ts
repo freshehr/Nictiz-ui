@@ -34,6 +34,7 @@ import { listPatientBundles, type BundleSummary } from '../fhir/bundle';
 import type { PatientView } from '../fhir/patient';
 import { isRecordable } from '../forms/registry';
 import { navigate } from '../shell';
+import { patientTabs } from './patient-tabs';
 
 /** One row of the left pane: a template, with what this patient has under it. */
 interface TemplateRow {
@@ -233,6 +234,7 @@ export class EpsCompositions extends LitElement {
         </p>
       </div>
 
+      ${patientTabs(this.patientId, 'compositions')}
       ${this.error ? html`<div class="message error">${this.error}</div>` : nothing}
       ${this.renderNewCompositionBanner()}
       ${this.renderBody()}

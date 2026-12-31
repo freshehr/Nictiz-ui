@@ -26,6 +26,7 @@
  */
 
 import type { FhirBundle } from '../fhir/bundle';
+import { cdrName } from '../openehr/organisation';
 
 /** Where a step is in its lifecycle. Drives the icon and the CSS class. */
 export type StepState = 'pending' | 'running' | 'done' | 'failed';
@@ -34,7 +35,8 @@ export type StepKey = 'validate' | 'commit' | 'map' | 'bundle';
 
 export interface PipelineStep {
   key: StepKey;
-  title: string;
+  /** A function where it names the CDR, which depends on the organisation. */
+  title: string | (() => string);
   /**
    * The monospace line under the title. Written as a function of the run so a
    * step can report the real uid and counts once they exist, and a plausible
@@ -56,7 +58,7 @@ export interface PipelineStep {
 export interface RunFacts {
   templateId: string;
   ehrId: string;
-  /** Composition uid, once EHRbase has assigned one. */
+  /** Composition uid, once the CDR has assigned one. */
   uid?: string;
   /**
    * True when this save replaced an existing composition rather than creating
@@ -152,11 +154,11 @@ export const STEPS: readonly PipelineStep[] = [
   },
   {
     key: 'commit',
-    title: 'Committing composition to EHRbase CDR',
+    title: () => `Committing composition to ${cdrName()}`,
     dwellMs: 700,
     line: (r) => {
       const verb = r.updated ? 'PUT' : 'POST';
-      const path = `${verb} /ehrbase/rest/openehr/v1/ehr/{ehrId}/composition`;
+      const path = `${verb} /rest/openehr/v1/ehr/{ehrId}/composition`;
       if (r.error) return `${path} … ${r.error}`;
       return `${path} … ${r.updated ? '200 OK (new version)' : '201 Created'}`;
     },

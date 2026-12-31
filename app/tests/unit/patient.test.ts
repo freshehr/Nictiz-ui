@@ -110,6 +110,8 @@ describe('toPatientView', () => {
     expect(toPatientView(ANNA, AS_OF)).toEqual({
       id: '1',
       name: 'Anna de Vries',
+      firstName: 'Anna',
+      lastName: 'de Vries',
       initials: 'AD',
       age: 52,
       sex: 'female',

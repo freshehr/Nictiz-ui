@@ -54,6 +54,7 @@ import {
   exportComposition,
   type MbForm,
 } from '../openehr/medblocks';
+import { activeOrganisation } from '../openehr/organisation';
 import { ROOT } from '../openehr/flat';
 import {
   validateMandatory,
@@ -631,8 +632,11 @@ export class EpsCompositionForm extends LitElement {
       return;
     }
 
-    this.busy = true;
+    this.setSaving(true);
     this.setStatus('info', 'Saving…');
+    // Every request below goes to the organisation the save started at, even if
+    // the back button changes the one on screen halfway.
+    const organisation = activeOrganisation();
 
     // The panel opens BEFORE the request so the first step is visibly running
     // while the POST is in flight, rather than every step resolving at once
@@ -665,9 +669,9 @@ export class EpsCompositionForm extends LitElement {
       const started = performance.now();
       const existingUid = this.isExisting ? (this.importedUid || this.uid) : '';
       const { uid } = existingUid
-        ? await updateComposition(this.ehrId, this.templateId, existingUid, flat)
-        : await postComposition(this.ehrId, this.templateId, flat);
-      const readBack = await getComposition(this.ehrId, uid);
+        ? await updateComposition(this.ehrId, this.templateId, existingUid, flat, organisation)
+        : await postComposition(this.ehrId, this.templateId, flat, organisation);
+      const readBack = await getComposition(this.ehrId, uid, organisation);
 
       // The 201 is what decides the outcome. The read-back is only counted, not
       // compared: EHRbase legitimately reformats values it stores — it returns
@@ -701,7 +705,7 @@ export class EpsCompositionForm extends LitElement {
         // second, purposeful read of a different representation.
         this.setStep('map', 'running');
         const mapStarted = performance.now();
-        const canonical = await getCompositionCanonical(this.ehrId, uid);
+        const canonical = await getCompositionCanonical(this.ehrId, uid, organisation);
         const bundle = await toFhir(this.templateId, canonical);
 
         // Counted from the Bundle the engine returned, never predicted.
@@ -715,7 +719,7 @@ export class EpsCompositionForm extends LitElement {
         const bundleStarted = performance.now();
         // The freshly committed uid rides along, so the stored Bundle can say
         // which composition (and which version of it) it was mapped from.
-        const bundleId = await storeBundle(bundle, this.patientId, uid);
+        const bundleId = await storeBundle(bundle, this.patientId, uid, organisation);
 
         this.run = { ...this.run, bundleId };
         await dwell(Math.max(0, stepDwell('bundle') - (performance.now() - bundleStarted)));
@@ -751,8 +755,14 @@ export class EpsCompositionForm extends LitElement {
       if (running) this.setStep(running.key, 'failed');
       this.setStatus('error', `Save failed: ${message}`);
     } finally {
-      this.busy = false;
+      this.setSaving(false);
     }
+  }
+
+  /** Tells the shell too, which doesn't switch organisations during a save. */
+  private setSaving(saving: boolean): void {
+    this.busy = saving;
+    this.dispatchEvent(new CustomEvent('saving-change', { detail: saving, bubbles: true }));
   }
 
   /** Moves one step to a new state. */

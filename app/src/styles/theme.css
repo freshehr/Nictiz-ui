@@ -256,6 +256,39 @@ eps-app .main {
   overflow: hidden;
 }
 
+/* Which organisation the page, or a composition, is for. One colour each, so that
+   a glance tells two apart; the name next to it is what carries the meaning. */
+eps-app .organisation-bar {
+  --org: var(--eps-text-muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 7px 28px;
+  background: color-mix(in srgb, var(--org) 9%, var(--eps-surface));
+  border-bottom: 2px solid var(--org);
+  font-size: 13px;
+}
+
+eps-app [data-colour='0'] { --org: #146063; }
+eps-app [data-colour='1'] { --org: #6a4c93; }
+eps-app [data-colour='2'] { --org: #b5541c; }
+eps-app [data-colour='3'] { --org: #2b5fa8; }
+
+eps-app .organisation-bar label {
+  color: var(--eps-text-muted);
+}
+
+eps-app .organisation-bar select {
+  padding: 4px 8px;
+  border: 1px solid var(--org);
+  border-radius: var(--eps-radius-sm);
+  background: var(--eps-surface);
+  color: var(--eps-text);
+  font: inherit;
+  font-weight: 600;
+}
+
 eps-app .view {
   flex: 1;
   overflow-y: auto;

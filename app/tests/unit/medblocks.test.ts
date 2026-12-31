@@ -313,3 +313,34 @@ describe('boundValues', () => {
     expect(form.serializeDeferredData).toBe(true);
   });
 });
+
+/**
+ * Medblocks groups `x|id` under `x` on import, so a field whose own path is `x|id`
+ * gets nothing and the value ends up in `deferredData`, which wins on export.
+ */
+describe('fields bound to a path with a suffix', () => {
+  const udi = 'eps/device:0/udi';
+  function groupedForm(fields: string[], deferred: Record<string, unknown>) {
+    const form = fakeForm(fields);
+    (form as any).import = () => {
+      form.deferredData = deferred;
+    };
+    return form;
+  }
+
+  it('get the stored value, which is then no longer deferred', async () => {
+    const form = groupedForm([`${udi}|id`], { [udi]: { id: '0123' } });
+    await importComposition(form, {});
+    expect((form.mbElements as any)[`${udi}|id`].data).toBe('0123');
+    expect(form.deferredData).toEqual({});
+  });
+
+  it('leave the parts that no field shows, so that a save keeps them', async () => {
+    const form = groupedForm([`${udi}|id`], {
+      [udi]: { id: '0123', issuer: 'GS1' },
+      'eps/other': 'kept',
+    });
+    await importComposition(form, {});
+    expect(form.deferredData).toEqual({ [udi]: { issuer: 'GS1' }, 'eps/other': 'kept' });
+  });
+});

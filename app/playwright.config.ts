@@ -30,6 +30,13 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     ...devices['Desktop Chrome'],
   },
+  // Files run side by side. The organisation tests create and delete patients at
+  // the default organisation, where the other tests work with whichever patient is
+  // listed last, so they wait. On their own: `playwright test organisations --no-deps`.
+  projects: [
+    { name: 'emr', testIgnore: ['**/tests/unit/**', '**/organisations.spec.ts'] },
+    { name: 'organisations', testMatch: '**/organisations.spec.ts', dependencies: ['emr'] },
+  ],
   webServer: {
     command: 'npm run dev',
     url: BASE_URL,

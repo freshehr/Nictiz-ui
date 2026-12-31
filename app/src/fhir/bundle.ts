@@ -13,6 +13,8 @@
  * this code navigates, not the specification.
  */
 
+import { apiFetch } from '../openehr/organisation';
+
 /** A coded value. Only the parts the viewer renders. */
 export interface Coding {
   system?: string;
@@ -99,7 +101,7 @@ async function json<T>(res: Response, context: string): Promise<T> {
  */
 export async function toFhir(templateId: string, canonical: unknown): Promise<FhirBundle> {
   return json<FhirBundle>(
-    await fetch(`/api/openfhir/$tofhir?templateId=${encodeURIComponent(templateId)}`, {
+    await apiFetch(`/api/openfhir/$tofhir?templateId=${encodeURIComponent(templateId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(canonical),
@@ -131,17 +133,22 @@ export async function storeBundle(
   bundle: FhirBundle,
   patientId?: string,
   compositionUid?: string,
+  organisation?: string,
 ): Promise<string> {
   const params = new URLSearchParams();
   if (patientId) params.set('patientId', patientId);
   if (compositionUid) params.set('compositionUid', compositionUid);
   const query = params.size ? `?${params}` : '';
   const stored = await json<FhirBundle>(
-    await fetch(`/api/fhir/Bundle${query}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bundle),
-    }),
+    await apiFetch(
+      `/api/fhir/Bundle${query}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bundle),
+      },
+      organisation,
+    ),
     'Bundle store',
   );
 
@@ -153,7 +160,7 @@ export async function storeBundle(
 
 export async function readBundle(id: string): Promise<FhirBundle> {
   return json<FhirBundle>(
-    await fetch(`/api/fhir/Bundle/${encodeURIComponent(id)}`),
+    await apiFetch(`/api/fhir/Bundle/${encodeURIComponent(id)}`),
     'Bundle read',
   );
 }
@@ -183,7 +190,7 @@ export interface BundleSummary {
  */
 export async function listPatientBundles(patientId: string): Promise<BundleSummary[]> {
   const body = await json<{ bundles?: BundleSummary[] }>(
-    await fetch(`/api/patients/${encodeURIComponent(patientId)}/bundles`),
+    await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/bundles`),
     'Bundle list',
   );
   return body.bundles ?? [];

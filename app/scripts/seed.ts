@@ -13,6 +13,7 @@
  *
  *   npm run seed             create patients that do not exist yet
  *   npm run seed -- --force  create a fresh set even if names already match
+ *   npm run seed -- --org org-b   at that organisation instead of the default one
  *
  * Requires the BFF (npm run dev:server) and both back ends.
  */
@@ -25,6 +26,16 @@ const here = dirname(fileURLToPath(import.meta.url));
 const BFF = process.env.BFF_BASE ?? 'http://localhost:3001';
 const TEMPLATE_ID = process.env.TEMPLATE_ID ?? 'EPS Patient Summary';
 const FORCE = process.argv.includes('--force');
+/** `--org org-b` or `--org=org-b`. Empty is the BFF's default organisation. */
+const ORG = (() => {
+  const args = process.argv.slice(2);
+  const at = args.findIndex((a) => a === '--org' || a.startsWith('--org='));
+  if (at < 0) return '';
+  const id = args[at].startsWith('--org=') ? args[at].slice('--org='.length) : args[at + 1];
+  if (!id || id.startsWith('--')) throw new Error('--org needs the id of an organisation');
+  return id;
+})();
+const ORG_HEADER: Record<string, string> = ORG ? { 'X-Organisation': ORG } : {};
 
 /** Marks every seeded resource as fictional. */
 const DEMO_TAG = {
@@ -71,7 +82,10 @@ function toFhirPatient(p: DemoPatient) {
 }
 
 async function api(path: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(`${BFF}${path}`, init);
+  const res = await fetch(`${BFF}${path}`, {
+    ...init,
+    headers: { ...ORG_HEADER, ...(init?.headers as Record<string, string>) },
+  });
   const text = await res.text();
   if (!res.ok) throw new Error(`${init?.method ?? 'GET'} ${path} → HTTP ${res.status}: ${text.slice(0, 600)}`);
   return text ? JSON.parse(text) : {};
@@ -90,7 +104,8 @@ async function compositionFor(index: number): Promise<Record<string, unknown>> {
 
   const startTime = new Date(Date.now() - index * 7 * 24 * 3600 * 1000)
     .toISOString()
-    .slice(0, 19);
+    // UTC, and said so: a time without an offset is a guess for whoever stores it.
+    .replace(/\.\d+Z$/, 'Z');
 
   return {
     ...golden,
@@ -116,9 +131,9 @@ async function existingPatientIds(p: DemoPatient): Promise<string[]> {
 
 async function main(): Promise<void> {
   const health = await api('/api/health');
-  if (health.ehrbase !== 'up' || health.fhir !== 'up') {
+  if (health.openehr !== 'up' || health.fhir !== 'up') {
     throw new Error(
-      `Both back ends must be up before seeding (ehrbase=${health.ehrbase}, fhir=${health.fhir}).`,
+      `Both back ends must be up before seeding (openEHR=${health.openehr}, fhir=${health.fhir}).`,
     );
   }
   if (!(health.templates ?? []).includes(TEMPLATE_ID)) {
@@ -127,7 +142,10 @@ async function main(): Promise<void> {
     );
   }
 
-  console.log(`Seeding ${DEMO_PATIENTS.length} demo patients against ${BFF}\n`);
+  console.log(
+    `Seeding ${DEMO_PATIENTS.length} demo patients at ${ORG || 'the default organisation'}, ` +
+      `${health.openehrBase}\n`,
+  );
 
   let created = 0;
   let skipped = 0;
@@ -180,7 +198,9 @@ async function main(): Promise<void> {
   const patients = (bundle.entry ?? []).map((e: any) => e.resource).filter(Boolean);
   let resolved = 0;
   for (const p of patients) {
-    const res = await fetch(`${BFF}/api/patients/${encodeURIComponent(p.id)}/ehr`);
+    const res = await fetch(`${BFF}/api/patients/${encodeURIComponent(p.id)}/ehr`, {
+      headers: ORG_HEADER,
+    });
     if (res.ok) resolved += 1;
   }
 

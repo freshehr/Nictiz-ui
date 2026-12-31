@@ -10,14 +10,17 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { adoptedEhrStatus, interceptorEhrId } from '../../server/ehr-link';
+import { adoptedEhrStatus, interceptorEhr, namesAnotherPatient } from '../../server/ehr-link';
+
+const interceptorEhrId = (patient: unknown, cdrId?: string) =>
+  interceptorEhr(patient, cdrId)?.ehrId ?? null;
 
 /** A Patient shaped like HAPI returns it after the interceptor ran. */
 function patientWith(...identifiers: Array<Record<string, unknown>>) {
   return { resourceType: 'Patient', id: '7', identifier: identifiers };
 }
 
-describe('interceptorEhrId', () => {
+describe('interceptorEhr', () => {
   it('finds the ehr-id among other identifiers', () => {
     const patient = patientWith(
       { system: 'http://fhir.nl/fhir/NamingSystem/bsn', value: '999900128' },
@@ -46,6 +49,40 @@ describe('interceptorEhrId', () => {
 
   it('ignores an ehr-id identifier with an empty value', () => {
     expect(interceptorEhrId(patientWith({ system: 'http://openehr.org/NamingSystem/ehr-id', value: '' }))).toBeNull();
+  });
+});
+
+describe('interceptorEhr with several CDRs', () => {
+  const system = 'http://openehr.org/NamingSystem/ehr-id';
+  const at = (cdr: string, value: string) => ({ system, value, assigner: { display: cdr } });
+
+  it('takes the id of the CDR asked for, wherever it is in the list', () => {
+    const patient = patientWith(at('ehrbase2', 'in-b'), at('local', 'in-a'));
+    expect(interceptorEhrId(patient, 'local')).toBe('in-a');
+    expect(interceptorEhrId(patient, 'ehrbase2')).toBe('in-b');
+  });
+
+  it("never answers with another CDR's EHR", () => {
+    expect(interceptorEhrId(patientWith(at('ehrbase2', 'in-b')), 'better')).toBeNull();
+  });
+
+  it('counts an id without an assigner as the first CDR: HAPI knew no other then', () => {
+    const patient = patientWith({ system, value: 'old' });
+    expect(interceptorEhrId(patient, 'local')).toBe('old');
+    expect(interceptorEhrId(patient, 'ehrbase2')).toBeNull();
+  });
+});
+
+describe('namesAnotherPatient', () => {
+  const statusOf = (value: string, namespace = 'fhir') => ({
+    subject: { _type: 'PARTY_SELF', external_ref: { namespace, id: { value } } },
+  });
+
+  it('is true only for an EHR that is linked to a different Patient', () => {
+    expect(namesAnotherPatient(statusOf('1'), '2', 'fhir')).toBe(true);
+    expect(namesAnotherPatient(statusOf('2'), '2', 'fhir')).toBe(false);
+    expect(namesAnotherPatient(statusOf('1', 'other'), '2', 'fhir')).toBe(false);
+    expect(namesAnotherPatient(bareStatus(), '2', 'fhir')).toBe(false);
   });
 });
 

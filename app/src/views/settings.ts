@@ -5,6 +5,7 @@
 import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { getStats, listTemplates, uploadTemplate, type HealthStatus, type Stats } from '../openehr/client';
+import { cdrName } from '../openehr/organisation';
 
 @customElement('eps-settings')
 export class EpsSettings extends LitElement {
@@ -77,12 +78,12 @@ export class EpsSettings extends LitElement {
           </div>
           <div class="card-body">
             <dl class="kv">
-              <dt>EHRbase</dt>
+              <dt>${cdrName()}</dt>
               <dd>
-                <span class="pill ${this.health?.ehrbase === 'up' ? 'up' : 'down'}">
-                  ${this.health?.ehrbase ?? 'checking…'}
+                <span class="pill ${this.health?.openehr === 'up' ? 'up' : 'down'}">
+                  ${this.health?.openehr ?? 'checking…'}
                 </span>
-                ${this.health?.ehrbaseBase ?? ''}
+                ${this.health?.openehrBase ?? ''}
               </dd>
 
               <dt>HAPI FHIR</dt>
@@ -153,7 +154,7 @@ export class EpsSettings extends LitElement {
                 data-testid="opt-upload"
               />
               <span class="muted">
-                Operational templates are uploaded to EHRbase and become available immediately.
+                Operational templates are uploaded to ${cdrName()} and become available immediately.
               </span>
             </div>
           </div>

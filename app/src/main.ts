@@ -14,6 +14,7 @@ import './styles/views.css';
 import './shell';
 
 import { resolveUser } from './auth/session';
+import { loadOrganisations } from './openehr/organisation';
 
 /**
  * Identity is resolved BEFORE the shell mounts.
@@ -27,11 +28,13 @@ import { resolveUser } from './auth/session';
  * default browser target does not support top-level await, and raising the
  * whole app's baseline for one call would be the wrong trade.
  *
- * `resolveUser()` never rejects (it falls back internally), so there is no
- * failure path here that should stop the app from starting.
+ * The organisations are loaded here for the same reason: which one is the
+ * default decides what a URL without `?org=` means.
+ *
+ * Neither ever rejects (both fall back internally), so there is no failure path here that should stop the app from starting.
  */
 async function bootstrap(): Promise<void> {
-  await resolveUser();
+  await Promise.all([resolveUser(), loadOrganisations()]);
   document.querySelector<HTMLDivElement>('#app')!.innerHTML = '<eps-app></eps-app>';
 }
 

@@ -24,21 +24,55 @@
  */
 const EHR_ID_SYSTEM_SUFFIX = 'openehr.org/NamingSystem/ehr-id';
 
-/**
- * The EHR id the HAPI interceptor stamped onto a Patient, or null when the
- * Patient carries none — which is what a stack without the interceptor
- * produces, and what tells the caller to provision an EHR itself.
- */
-export function interceptorEhrId(patient: unknown): string | null {
-  const identifiers = (patient as { identifier?: unknown })?.identifier;
-  if (!Array.isArray(identifiers)) return null;
+/** An EHR id as HAPI records it on a Patient. */
+export interface EhrIdentifier {
+  system: string;
+  ehrId: string;
+  /** The CDR the EHR is in, by its id in the stack's `cdrs.yml`. */
+  cdrId?: string;
+}
 
-  for (const id of identifiers) {
+/** Every EHR id on a Patient. One per CDR the interceptor used. */
+export function ehrIdentifiers(patient: unknown): EhrIdentifier[] {
+  const identifiers = (patient as { identifier?: unknown })?.identifier;
+  if (!Array.isArray(identifiers)) return [];
+
+  return identifiers.flatMap((id): EhrIdentifier[] => {
     const system = typeof id?.system === 'string' ? id.system : '';
     const value = typeof id?.value === 'string' ? id.value : '';
-    if (value && system.endsWith(EHR_ID_SYSTEM_SUFFIX)) return value;
-  }
-  return null;
+    if (!value || !system.endsWith(EHR_ID_SYSTEM_SUFFIX)) return [];
+    const display = id?.assigner?.display;
+    return [{ system, ehrId: value, cdrId: typeof display === 'string' ? display : undefined }];
+  });
+}
+
+/**
+ * The EHR a Patient has in one CDR, or null when it names none there.
+ *
+ * Null is what a stack without the interceptor produces, and what tells the
+ * caller to provision an EHR itself. An id without an assigner comes from
+ * before HAPI knew more than one CDR, so it belongs to the stack's own
+ * (`local`). Without a `cdrId` there is only one CDR and the first id is it.
+ */
+export function interceptorEhr(patient: unknown, cdrId?: string): EhrIdentifier | null {
+  const all = ehrIdentifiers(patient);
+  if (!cdrId) return all[0] ?? null;
+  return all.find((e) => (e.cdrId ?? 'local') === cdrId) ?? null;
+}
+
+/**
+ * True when an EHR already names a different Patient as its subject.
+ *
+ * Two Patients share an EHR when the same BSN is registered twice: the patient
+ * index knows one person and gives both the EHR it has. Making the second one
+ * the subject would take the EHR away from the first in every lookup by
+ * subject, so the caller leaves it alone; the second finds it by the id on the
+ * Patient.
+ */
+export function namesAnotherPatient(status: unknown, patientId: string, namespace: string): boolean {
+  const ref = (status as any)?.subject?.external_ref;
+  const subject = ref?.id?.value;
+  return typeof subject === 'string' && ref?.namespace === namespace && subject !== patientId;
 }
 
 /**

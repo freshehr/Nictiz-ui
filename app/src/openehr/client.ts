@@ -1,22 +1,27 @@
 /**
- * openEHR client. Talks only to the BFF — never directly to EHRbase — so no
+ * openEHR client. Talks only to the BFF — never directly to a CDR — so no
  * credentials and no CORS concerns reach the browser.
  */
+
+import { apiFetch } from './organisation';
 
 export type FlatComposition = Record<string, unknown>;
 
 export interface HealthStatus {
-  ehrbase: string;
+  /** The active organisation's openEHR server. */
+  openehr: string;
+  /** Every organisation's openEHR server: `up` or `down`. */
+  organisations?: { id: string; openehr: string }[];
   fhir: string;
   openfhir: string;
   /** Hades, the stack's FHIR terminology server (SNOMED CT / LOINC). */
   hades: string;
   templates: string[];
-  ehrbaseBase?: string;
+  openehrBase?: string;
   fhirBase?: string;
   openfhirBase?: string;
   hadesBase?: string;
-  ehrbaseDetail?: string;
+  openehrDetail?: string;
   fhirDetail?: string;
   openfhirDetail?: string;
   hadesDetail?: string;
@@ -63,15 +68,15 @@ async function json<T>(res: Response, context: string): Promise<T> {
 }
 
 export async function getHealth(): Promise<HealthStatus> {
-  return json<HealthStatus>(await fetch('/api/health'), 'health check');
+  return json<HealthStatus>(await apiFetch('/api/health'), 'health check');
 }
 
 export async function getStats(): Promise<Stats> {
-  return json<Stats>(await fetch('/api/stats'), 'stats');
+  return json<Stats>(await apiFetch('/api/stats'), 'stats');
 }
 
 export async function listTemplates(): Promise<string[]> {
-  const body = await json<{ templates: string[] }>(await fetch('/api/templates'), 'template list');
+  const body = await json<{ templates: string[] }>(await apiFetch('/api/templates'), 'template list');
   return body.templates ?? [];
 }
 
@@ -83,7 +88,7 @@ export async function listTemplates(): Promise<string[]> {
  */
 export async function getWebTemplate(templateId: string): Promise<any> {
   return json<any>(
-    await fetch(`/api/templates/${encodeURIComponent(templateId)}/webtemplate`),
+    await apiFetch(`/api/templates/${encodeURIComponent(templateId)}/webtemplate`),
     'web template fetch',
   );
 }
@@ -103,7 +108,7 @@ function templateResponseText(body: string): string {
 
 /** Uploads an OPT (XML). Returns EHRbase's response body as text. */
 export async function uploadTemplate(xml: string): Promise<string> {
-  const res = await fetch('/api/templates', {
+  const res = await apiFetch('/api/templates', {
     method: 'POST',
     headers: { 'Content-Type': 'application/xml' },
     body: xml,
@@ -118,7 +123,7 @@ export async function uploadTemplate(xml: string): Promise<string> {
 }
 
 export async function getGoldenFixture(): Promise<FlatComposition> {
-  return json<FlatComposition>(await fetch('/api/golden'), 'golden fixture fetch');
+  return json<FlatComposition>(await apiFetch('/api/golden'), 'golden fixture fetch');
 }
 
 /** Compositions in one EHR, flat and grouped by template. */
@@ -126,7 +131,7 @@ export async function listCompositions(
   ehrId: string,
 ): Promise<{ compositions: CompositionSummary[]; groups: TemplateGroup[] }> {
   const body = await json<{ compositions: CompositionSummary[]; groups: TemplateGroup[] }>(
-    await fetch(`/api/ehr/${encodeURIComponent(ehrId)}/compositions`),
+    await apiFetch(`/api/ehr/${encodeURIComponent(ehrId)}/compositions`),
     'composition list',
   );
   return { compositions: body.compositions ?? [], groups: body.groups ?? [] };
@@ -135,7 +140,7 @@ export async function listCompositions(
 /** Creates an EHR, optionally linked to a FHIR patient. */
 export async function createEhr(patientId?: string): Promise<string> {
   const body = await json<any>(
-    await fetch('/api/ehr', {
+    await apiFetch('/api/ehr', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patientId ? { patientId } : {}),
@@ -154,15 +159,17 @@ export async function postComposition(
   ehrId: string,
   templateId: string,
   flat: FlatComposition,
+  organisation?: string,
 ): Promise<CompositionResult> {
   const raw = await json<any>(
-    await fetch(
+    await apiFetch(
       `/api/ehr/${encodeURIComponent(ehrId)}/composition?templateId=${encodeURIComponent(templateId)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(flat),
       },
+      organisation,
     ),
     'composition POST',
   );
@@ -187,13 +194,14 @@ export async function updateComposition(
   templateId: string,
   uid: string,
   flat: FlatComposition,
+  organisation?: string,
 ): Promise<CompositionResult> {
   const body = Object.fromEntries(
     Object.entries(flat).filter(([key]) => !key.endsWith('/_uid')),
   );
 
   const raw = await json<any>(
-    await fetch(
+    await apiFetch(
       `/api/ehr/${encodeURIComponent(ehrId)}/composition/${encodeURIComponent(uid)}` +
         `?templateId=${encodeURIComponent(templateId)}`,
       {
@@ -201,6 +209,7 @@ export async function updateComposition(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       },
+      organisation,
     ),
     'composition PUT',
   );
@@ -227,9 +236,17 @@ function extractUid(raw: any): string {
   );
 }
 
-export async function getComposition(ehrId: string, uid: string): Promise<FlatComposition> {
+export async function getComposition(
+  ehrId: string,
+  uid: string,
+  organisation?: string,
+): Promise<FlatComposition> {
   return json<FlatComposition>(
-    await fetch(`/api/ehr/${encodeURIComponent(ehrId)}/composition/${encodeURIComponent(uid)}`),
+    await apiFetch(
+      `/api/ehr/${encodeURIComponent(ehrId)}/composition/${encodeURIComponent(uid)}`,
+      {},
+      organisation,
+    ),
     'composition GET',
   );
 }
@@ -246,10 +263,16 @@ export async function getComposition(ehrId: string, uid: string): Promise<FlatCo
  * it is only handed to the mapping engine, and inventing an RM type for it
  * would be a fiction this app never validates.
  */
-export async function getCompositionCanonical(ehrId: string, uid: string): Promise<unknown> {
+export async function getCompositionCanonical(
+  ehrId: string,
+  uid: string,
+  organisation?: string,
+): Promise<unknown> {
   return json<unknown>(
-    await fetch(
+    await apiFetch(
       `/api/ehr/${encodeURIComponent(ehrId)}/composition/${encodeURIComponent(uid)}?format=canonical`,
+      {},
+      organisation,
     ),
     'canonical composition GET',
   );

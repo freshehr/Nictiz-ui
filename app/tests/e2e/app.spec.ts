@@ -55,7 +55,10 @@ test.describe('shell and navigation', () => {
   test('@stack dashboard reports every back end and non-zero counts', async ({ page }) => {
     await page.goto('/#/dashboard');
 
-    await expect(page.locator('.pill', { hasText: 'EHRbase up' })).toBeVisible({ timeout: 15_000 });
+    // The first pill names the openEHR server of the default organisation.
+    const { organisations } = await (await page.request.get('/api/organisations')).json();
+    const cdr = `${organisations[0].cdr} up`;
+    await expect(page.locator('.pill', { hasText: cdr })).toBeVisible({ timeout: 15_000 });
     await expect(page.locator('.pill', { hasText: 'openFHIR up' })).toBeVisible();
 
     // All four, by exact text. `hasText: 'FHIR up'` alone is a substring match
@@ -63,7 +66,7 @@ test.describe('shell and navigation', () => {
     // assertion would still pass. toHaveText normalises the template's newline
     // padding, which an anchored /^FHIR up$/ regex would not.
     await expect(page.locator('.pill')).toHaveText([
-      'EHRbase up',
+      cdr,
       'FHIR up',
       'openFHIR up',
       'Hades up',
@@ -108,6 +111,31 @@ test.describe('patients', () => {
       timeout: 15_000,
     });
     await expect(page.locator('.patient-card', { hasText: 'Lars Smit' })).toHaveCount(0);
+  });
+
+  // What versions before 1.0.0 left behind: HAPI's EHR on the Patient, and next to
+  // it one of this app's own, which is where everything was saved.
+  test('@stack a patient with two EHRs keeps the one that was written to', async ({ page }) => {
+    const { fhirBase } = await (await page.request.get('/api/health')).json();
+    const patient = await (
+      await page.request.post(`${fhirBase}/Patient`, {
+        headers: { 'Content-Type': 'application/fhir+json' },
+        data: { resourceType: 'Patient', name: [{ family: `TwoEhrs${Date.now()}` }] },
+      })
+    ).json();
+    const ehrOf = async () =>
+      (await (await page.request.get(`/api/patients/${patient.id}/ehr`)).json()).ehrId;
+
+    // Nothing names the Patient as subject yet, so the id on the Patient counts.
+    const fromHapi = await ehrOf();
+    expect(JSON.stringify(patient.identifier)).toContain(fromHapi);
+
+    const own = await page.request.post('/api/ehr', { data: { patientId: patient.id } });
+    const ownId = (await own.json()).ehr_id.value;
+    expect(ownId).not.toBe(fromHapi);
+    expect(await ehrOf()).toBe(ownId);
+
+    await page.request.delete(`/api/patients/${patient.id}`);
   });
 
   test('@stack creating a patient auto-generates a linked EHR', async ({ page }) => {
@@ -660,7 +688,7 @@ test.describe('save pipeline and the Patient Summary', () => {
     // The call to action navigates rather than just closing the modal, which
     // is exactly what it used to do.
     await page.locator('[data-testid=pipeline-cta]').click();
-    await expect(page).toHaveURL(/\/summary\?.*bundle=\d+/, { timeout: 15_000 });
+    await expect(page).toHaveURL(/\/summary\?.*bundle=[\w-]+/, { timeout: 15_000 });
 
     const summary = page.locator('eps-patient-summary');
     await expect(summary.locator('[data-testid=summary-banner]')).toBeVisible({ timeout: 15_000 });
@@ -716,7 +744,7 @@ test.describe('save pipeline and the Patient Summary', () => {
       timeout: 60_000,
     });
     await page.locator('[data-testid=pipeline-cta]').click();
-    await expect(page).toHaveURL(/\/summary\?.*bundle=\d+/, { timeout: 15_000 });
+    await expect(page).toHaveURL(/\/summary\?.*bundle=[\w-]+/, { timeout: 15_000 });
 
     const url = page.url();
     await page.goto(url);
@@ -781,7 +809,7 @@ test.describe('save pipeline and the Patient Summary', () => {
 
     // Clicking it opens the same summary view the pipeline CTA lands on.
     await row.click();
-    await expect(page).toHaveURL(/#\/patients\/.+\/bundles\/\d+/, { timeout: 15_000 });
+    await expect(page).toHaveURL(/#\/patients\/.+\/bundles\/[\w-]+/, { timeout: 15_000 });
     await expect(
       page.locator('eps-patient-summary [data-testid=summary-banner]'),
     ).toBeVisible({ timeout: 15_000 });

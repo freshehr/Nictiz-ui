@@ -9,6 +9,7 @@
 import { LitElement, html, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { getStats, type HealthStatus, type Stats } from '../openehr/client';
+import { cdrName } from '../openehr/organisation';
 import { navigate } from '../shell';
 
 @customElement('eps-dashboard')
@@ -37,7 +38,7 @@ export class EpsDashboard extends LitElement {
   }
 
   render() {
-    const ehrbaseUp = this.health?.ehrbase === 'up';
+    const openehrUp = this.health?.openehr === 'up';
     const fhirUp = this.health?.fhir === 'up';
     const openfhirUp = this.health?.openfhir === 'up';
     const hadesUp = this.health?.hades === 'up';
@@ -65,10 +66,13 @@ export class EpsDashboard extends LitElement {
           </div>
           <div class="card-body">
             <div class="template-row">
-              <span class="pill ${ehrbaseUp ? 'up' : 'down'}">
-                EHRbase ${this.health?.ehrbase ?? 'checking…'}
+              <span class="pill ${openehrUp ? 'up' : 'down'}">
+                ${cdrName()} ${this.health?.openehr ?? 'checking…'}
               </span>
-              <span class="mono muted">${this.health?.ehrbaseBase ?? ''}</span>
+              <span class="mono muted">
+                ${this.health?.openehrBase ?? ''}
+                ${this.health?.openehrDetail ? `: ${this.health.openehrDetail}` : ''}
+              </span>
             </div>
             <div class="template-row">
               <span class="pill ${fhirUp ? 'up' : 'down'}">

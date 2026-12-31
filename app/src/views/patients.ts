@@ -6,15 +6,24 @@
  */
 
 import { LitElement, html, nothing } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 import {
   searchPatients,
   createPatient,
   deletePatient,
+  findPatientsByBsn,
   getDeletionPreview,
   type DeleteResult,
+  type DeletionPreview,
 } from '../fhir/client';
-import { validateDraft, type PatientDraft, type PatientView } from '../fhir/patient';
+import {
+  draftFrom,
+  sharedRecordNote,
+  validateDraft,
+  type PatientDraft,
+  type PatientView,
+} from '../fhir/patient';
+import { cdrName, organisationInfo, type OrganisationInfo } from '../openehr/organisation';
 import { navigate } from '../shell';
 import './confirm-dialog';
 
@@ -29,6 +38,12 @@ const EMPTY_DRAFT: PatientDraft = {
   bsn: '',
 };
 
+/** Someone who was open at another organisation when the user switched to this one. */
+export interface Candidate {
+  patient: PatientView;
+  from: OrganisationInfo;
+}
+
 const GENDERS = ['female', 'male', 'other', 'unknown'];
 
 @customElement('eps-patients')
@@ -36,6 +51,11 @@ export class EpsPatients extends LitElement {
   createRenderRoot() {
     return this;
   }
+
+  @property({ attribute: false }) candidate?: Candidate;
+  /** Who the candidate is here, by BSN. Undefined until the search has answered. */
+  @state() private registered?: PatientView[];
+  @state() private matchError = '';
 
   @state() private patients: PatientView[] = [];
   @state() private query = '';
@@ -52,13 +72,17 @@ export class EpsPatients extends LitElement {
   @state() private pendingDelete?: PatientView;
   @state() private deleting = false;
   /** Counts for the dialog copy, once the preview has come back. */
-  @state() private preview?: { compositions: number; bundles: number };
+  @state() private preview?: DeletionPreview;
 
   private debounce?: ReturnType<typeof setTimeout>;
 
   connectedCallback(): void {
     super.connectedCallback();
     void this.search();
+  }
+
+  willUpdate(changed: Map<string, unknown>): void {
+    if (changed.has('candidate')) void this.findCandidate();
   }
 
   disconnectedCallback(): void {
@@ -85,10 +109,88 @@ export class EpsPatients extends LitElement {
     this.debounce = setTimeout(() => void this.search(), SEARCH_DEBOUNCE_MS);
   }
 
+  // --- a patient from another organisation ------------------------------------
+
+  /** Looks for the candidate among this organisation's patients. */
+  private async findCandidate(): Promise<void> {
+    const candidate = this.candidate;
+    const bsn = candidate?.patient.identifier;
+    this.registered = undefined;
+    this.matchError = '';
+    if (!candidate) return;
+
+    try {
+      const matches = bsn ? await findPatientsByBsn(bsn) : [];
+      if (this.candidate === candidate) this.registered = matches;
+    } catch (err) {
+      if (this.candidate === candidate) this.matchError = (err as Error).message;
+    }
+  }
+
+  private renderCandidate() {
+    if (!this.candidate || this.creating) return nothing;
+    const { patient, from } = this.candidate;
+    const here = organisationInfo()?.name ?? 'this organisation';
+
+    if (this.matchError) {
+      return html`<div class="message error" data-testid="candidate">
+        Could not check whether ${patient.name} is registered at ${here}: ${this.matchError}
+      </div>`;
+    }
+    if (!this.registered) {
+      return html`<div class="message info" data-testid="candidate">
+        <span class="spinner"></span> Looking for ${patient.name} at ${here}…
+      </div>`;
+    }
+
+    const found = this.registered.length > 0;
+    return html`
+      <div class="card candidate" data-testid="candidate">
+        <div class="card-body">
+          <div>
+            <b>
+              ${found
+                ? `${patient.name} is also registered at ${here}.`
+                : patient.identifier
+                  ? `${patient.name} isn't registered at ${here} yet.`
+                  : `${patient.name} was open at ${from.name}.`}
+            </b>
+            <p class="muted">
+              ${found
+                ? `Found by BSN. ${here} has its own record of them.`
+                : patient.identifier
+                  ? `Registering them here gives them a record of their own at ${here}, with the ` +
+                    `same BSN as at ${from.name}.`
+                  : `They have no BSN, so check the list below before registering them at ${here}: ` +
+                    'they may already be in it.'}
+            </p>
+          </div>
+          ${found
+            ? this.registered.map(
+                (p) => html`<button
+                  class="btn primary"
+                  @click=${() => navigate(`#/patients/${encodeURIComponent(p.id)}/compositions`)}
+                  data-testid="candidate-open"
+                >
+                  Open ${p.name}
+                </button>`,
+              )
+            : html`<button
+                class="btn primary"
+                @click=${() => this.openForm(draftFrom(patient))}
+                data-testid="candidate-register"
+              >
+                Register ${patient.name} here
+              </button>`}
+        </div>
+      </div>
+    `;
+  }
+
   // --- creating a patient ---------------------------------------------------
 
-  private openForm(): void {
-    this.draft = { ...EMPTY_DRAFT };
+  private openForm(draft: PatientDraft = EMPTY_DRAFT): void {
+    this.draft = { ...draft };
     this.draftErrors = {};
     this.created = '';
     this.creating = true;
@@ -111,7 +213,7 @@ export class EpsPatients extends LitElement {
   /**
    * Creates the patient and their EHR, then puts them on screen.
    *
-   * The EHR id is assigned by EHRbase, not chosen here — see `createPatient`.
+   * The EHR id is assigned by the openEHR server, not chosen here — see `createPatient`.
    * A patient created without one would be unreachable from every other view,
    * so that case is surfaced as a warning rather than passed off as success.
    */
@@ -124,6 +226,8 @@ export class EpsPatients extends LitElement {
     this.error = '';
     try {
       const { patientId, ehrId } = await createPatient(this.draft);
+      // Left for another view or organisation meanwhile: don't pull the user back.
+      if (!this.isConnected) return;
 
       this.created = ehrId
         ? `Created ${this.draft.firstName} ${this.draft.lastName} — EHR ${ehrId.slice(0, 8)}…`
@@ -135,6 +239,7 @@ export class EpsPatients extends LitElement {
       // the moment they are created.
       this.query = '';
       await this.search();
+      if (!this.isConnected) return;
       // Land on the new patient: creating one is almost always the first step
       // of recording something for them.
       if (ehrId) navigate(`#/patients/${encodeURIComponent(patientId)}/compositions`);
@@ -164,7 +269,7 @@ export class EpsPatients extends LitElement {
       // Guard against a slow preview for a patient the user has since dismissed
       // or swapped — otherwise it would repopulate a closed dialog's counts.
       if (this.pendingDelete?.id === patient.id) {
-        this.preview = { compositions: preview.compositions, bundles: preview.bundles };
+        this.preview = preview;
       }
     } catch {
       // A failed preview is not worth blocking the delete over: the counts are
@@ -219,7 +324,7 @@ export class EpsPatients extends LitElement {
     return failures
       ? `Deleted ${patient.name} and ${removed}, but ${failures} item${failures === 1 ? '' : 's'} ` +
         `could not be removed.`
-      : `Deleted ${patient.name} — ${removed} removed.`;
+      : `Deleted ${patient.name} — ${removed} removed.${sharedRecordNote(result.sharedWith)}`;
   }
 
   /**
@@ -235,11 +340,12 @@ export class EpsPatients extends LitElement {
       return 'This permanently removes the patient, their openEHR compositions and their ' +
         'stored FHIR bundles. This cannot be undone.';
     }
-    const { compositions, bundles } = this.preview;
+    const { compositions, bundles, sharedWith } = this.preview;
     return (
       `This permanently removes the patient, their ${compositions} openEHR ` +
       `composition${compositions === 1 ? '' : 's'}, and ${bundles} stored FHIR ` +
-      `bundle${bundles === 1 ? '' : 's'}. This cannot be undone.`
+      `bundle${bundles === 1 ? '' : 's'}. This cannot be undone.` +
+      sharedRecordNote(sharedWith)
     );
   }
 
@@ -265,7 +371,7 @@ export class EpsPatients extends LitElement {
         </button>
         <button
           class="btn primary"
-          @click=${this.openForm}
+          @click=${() => this.openForm()}
           ?disabled=${this.creating}
           data-testid="new-patient"
         >
@@ -275,6 +381,7 @@ export class EpsPatients extends LitElement {
 
       ${this.created ? html`<div class="message success">${this.created}</div>` : nothing}
       ${this.error ? html`<div class="message error">${this.error}</div>` : nothing}
+      ${this.renderCandidate()}
       ${this.creating ? this.renderForm() : nothing}
       ${this.renderList()}
 
@@ -324,7 +431,7 @@ export class EpsPatients extends LitElement {
           </div>
 
           <p class="muted form-note">
-            The EHR id is generated by EHRbase and linked to this patient automatically — there is
+            The EHR id is generated by ${cdrName()} and linked to this patient automatically — there is
             nothing to enter for it.
           </p>
 

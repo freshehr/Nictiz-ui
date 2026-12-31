@@ -93,6 +93,8 @@ generates its secrets and the Job registers the clients.
 | Key | Default | Notes |
 |---|---|---|
 | `image.tag` | `latest` | Pin an immutable tag in production |
+| `organisations` | `[]` | Who the app can work as, each with a FHIR address and a CDR; replaces `upstreams.ehrbaseBase` and `.fhirBase`. Needed on a stack with Idem. Format in `values.yaml` |
+| `upstreams.unioBase` | *(empty)* | Unio's in-cluster address. Set, the app shows a patient's compositions at every organisation |
 | `ingress.host` | `nictiz-demo.yourdomain.com` | Must resolve to the LB IP; also becomes the OAuth redirect URI |
 | `oidc.tokenUrl` | in-cluster Keycloak | Where the BFF fetches its `client_credentials` tokens |
 | `oidc.issuerUrl` | *(none — required)* | The realm's PUBLIC issuer on the **stack** host, not this one |

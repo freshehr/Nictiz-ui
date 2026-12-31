@@ -35,6 +35,9 @@ export interface PatientView {
   birthDate?: string;
   /** First identifier value — the BSN in a Dutch deployment. */
   identifier?: string;
+  /** The name in parts, for registering the same person somewhere else. */
+  firstName?: string;
+  lastName?: string;
 }
 
 type HumanName = NonNullable<FhirPatient['name']>[number];
@@ -109,7 +112,23 @@ export function toPatientView(patient: FhirPatient, asOf: Date = new Date()): Pa
     sex: patient.gender,
     birthDate: patient.birthDate,
     identifier: bsnOf(patient),
+    firstName: (preferredName(patient)?.given ?? []).filter(Boolean).join(' '),
+    lastName: preferredName(patient)?.family ?? '',
   };
+}
+
+/**
+ * Said when a patient shares their EHR, which happens when the same BSN is
+ * registered twice at one organisation. Deleting one of the two keeps the
+ * record for the other.
+ */
+export function sharedRecordNote(sharedWith: string[] | undefined): string {
+  const n = sharedWith?.length ?? 0;
+  if (!n) return '';
+  return (
+    ` The openEHR compositions are kept, because ${n} other ` +
+    `${n === 1 ? 'patient here has' : 'patients here have'} the same record.`
+  );
 }
 
 /** Pulls Patient resources out of a FHIR searchset Bundle. */
@@ -120,6 +139,18 @@ export function patientsFromBundle(bundle: any): FhirPatient[] {
 }
 
 // --- creating a patient -----------------------------------------------------
+
+/** A draft filled in from a patient registered elsewhere. */
+export function draftFrom(patient: PatientView): PatientDraft {
+  return {
+    firstName: patient.firstName ?? '',
+    lastName: patient.lastName ?? '',
+    // A partial FHIR date (`1974`) can't go into a date input.
+    birthDate: /^\d{4}-\d{2}-\d{2}$/.test(patient.birthDate ?? '') ? patient.birthDate! : '',
+    gender: patient.sex ?? 'unknown',
+    bsn: patient.identifier ?? '',
+  };
+}
 
 export interface PatientDraft {
   firstName: string;

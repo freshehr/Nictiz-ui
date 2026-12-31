@@ -51,6 +51,16 @@ describe('parseRoute', () => {
     });
   });
 
+  it('routes to the region, and to one composition in it', () => {
+    expect(parseRoute('#/patients/p-1/region')).toEqual({ view: 'region', patientId: 'p-1' });
+    expect(parseRoute('#/patients/p-1/region/u%3A%3Adefault%3A%3A1?org=org-b')).toEqual({
+      view: 'summary',
+      patientId: 'p-1',
+      regionUid: 'u::default::1',
+      organisation: 'org-b',
+    });
+  });
+
   it('leaves the template undefined when the URL omits it', () => {
     // The form must be able to tell "no template named" from "this template",
     // rather than silently substituting one.

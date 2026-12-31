@@ -51,6 +51,33 @@ upstreams:
   # Hades, the stack's FHIR terminology server. Includes the /fhir prefix — its
   # whole API lives under it, same as fhirBase.
   hadesBase: http://hades:8080/fhir
+  # Unio, for a patient's compositions at every organisation. Without the /unio of
+  # its public address, which exists only in the ingress. Empty: no such view.
+  unioBase: ""
+
+# ── Organisations ────────────────────────────────────────────────────────────
+# Empty: a stack without federation. One CDR and one patient list, from
+# `upstreams.ehrbaseBase` and `upstreams.fhirBase` above, and no switcher.
+#
+# On a stack with Idem, HAPI has a tenant per organisation, each with a CDR of
+# its own, and a FHIR address without a tenant answers 400. List every
+# organisation the stack runs; users pick one in the bar at the top. The first is
+# the default. The list replaces the two upstreams above.
+#
+#   - id: org-a                 # in the page's address, so keep it stable
+#     name: Organisation A
+#     community: 1              # optional; organisations sharing a patient index
+#     fhirBase: http://hapi:8080/fhir/org-a
+#     cdr:
+#       id: local               # the CDR's id in the stack's cdrs.yml
+#       name: EHRbase
+#       baseUrl: http://ehrbase:8080/ehrbase/rest/openehr/v1
+#       dialect: ehrbase        # or: better
+#       unioNode: ehrbase       # its nodeId in Unio's registry, if not the same as id
+#
+# A mistake here stops the pod at startup, on purpose: a patient registry paired
+# with the wrong CDR would file clinical data in the wrong place.
+organisations: []
 
 # ── BFF→EHRbase credentials (OIDC client_credentials) ────────────────────────
 # EHRbase validates Bearer tokens natively (SECURITY_AUTHTYPE=OAUTH in the

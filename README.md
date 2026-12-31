@@ -32,10 +32,51 @@ Then open http://localhost:5173.
 |---|---|
 | `npm run dev` | BFF and Vite together |
 | `npm run register` | Registers `nictiz-ui-svc`/`nictiz-ui` + the demo user in the local Keycloak (idempotent; the stack repo stays agnostic of this app) |
-| `npm run seed` | Creates 6 demo patients, each with a linked EHR and one composition |
+| `npm run seed` | Creates 6 demo patients, each with a linked EHR and one composition. `-- --org org-b` does it at another organisation |
 | `npm test` | Unit tests — no backend needed |
 | `npm run test:e2e` | Browser tests — needs the stack up and seeded |
 | `npm run build` | Typecheck and production build |
+
+### Working as more than one organisation
+
+The stack can run up to three openEHR servers. Each belongs to an organisation
+with patients of its own, a tenant in HAPI:
+
+| Organisation | openEHR server | Patients | Runs with |
+|---|---|---|---|
+| A (`org-a`), the default | EHRbase | `/fhir/org-a` | `FEDERATION=1` |
+| B (`org-b`) | EHRbase 2 | `/fhir/org-b` | `FEDERATION=1` |
+| C (`org-c`) | Better | `/fhir/org-c` | `BETTER=1` |
+
+Start this app with the switch the stack was started with, or put it in `.env`:
+
+```bash
+BETTER=1 npm run dev                # A, B and C; FEDERATION=1 is A and B
+npm run seed -- --org org-c         # demo patients at C as well
+BETTER=1 npm run stack:verify
+```
+
+A bar at the top then says which organisation you work as, and switches. Patients,
+EHRs, compositions, templates and counts all come from and go to that one. The
+choice is in the page's address (`?org=org-b`), so links and reloads keep it and
+two tabs can differ. Without a switch there is one organisation and no bar.
+
+Switching with a patient open looks for the same BSN at the other organisation.
+If nobody there has it, you can register the person: a second FHIR Patient, with an
+EHR of its own. Nothing is copied.
+
+**The region.** A patient's page has a second tab with their compositions at every
+organisation. The BFF asks Unio, by BSN; Unio finds the EHRs through Idem and queries
+the CDRs. Your own compositions open in the form. Those of others open as a
+read-only patient summary, which is read through Unio, mapped by openFHIR and stored
+nowhere. If an organisation doesn't answer, the page says the list is incomplete.
+Unio remembers who has which EHR for a minute, so a registration at another
+organisation can take that long to show up. A patient without a BSN can't be found.
+
+EHRbase 2 and Better have no port on the host, so locally the BFF calls them
+through the stack's nginx. It trusts that certificate through `OPENEHR_CA_FILE`,
+which defaults to the one in `../freshehr-open-health-stack` and needs Node 22.19
+or later. Restart the BFF after the stack renews its certificate.
 
 ---
 
@@ -150,6 +191,10 @@ helm upgrade --install nictiz-ui charts/nictiz-ui \
   -f charts/nictiz-ui/values-hetzner.yaml \
   --set ingress.host=nictiz-demo.<domain>
 ```
+
+`organisations` in `values-hetzner.yaml` lists who the app can work as, and needs
+a stack release with Idem, EHRbase 2 and Better. For a stack without them, set it to
+`[]`: the app then uses the one CDR and FHIR address under `upstreams`.
 
 The image tag comes from `values-hetzner.yaml`. To cut and deploy a new one, see
 [Releasing a new version to Hetzner](#releasing-a-new-version-to-hetzner).
@@ -280,6 +325,15 @@ hetzner file on top, so it wins. Bumping only the base does nothing in
 production — and the base says `tag: latest`, which is how a rolling restart
 silently changes which build is serving.
 
+### 1.1.0 goes out together with the stack
+
+1.1.0 works with an organisation's tenant in HAPI (`/fhir/org-a`). The stack version
+with those tenants refuses `/fhir/Patient`, which is what 1.0.0 asks for, and 1.1.0's
+`values-hetzner.yaml` finds nothing on a stack without them. So deploy the stack,
+then this app right after it. The stack's upgrade runbook
+(`.claude/skills/upgrade-stack/SKILL.md`) also moves the existing patients to
+organisation A.
+
 ### Before the next release: the registry moves
 
 **This is a one-time step, and the next release is the one that hits it.**
@@ -309,19 +363,12 @@ docker manifest inspect ghcr.io/freshehrteam/nictiz-ui:0.3.0 >/dev/null && echo 
 | | |
 |---|---|
 | Running on Hetzner | `openfhir/nictiz-ui:1.0.0` (Docker Hub), helm revision 11 |
-| Newest git tag | `v1.0.0` — **10 commits behind `main`** |
-| `Chart.yaml` / `values-hetzner.yaml` | `0.1.1` / `0.1.0` — both stale, neither matches what runs |
+| Newest git tag | `v1.0.0` |
+| `Chart.yaml` / `values-hetzner.yaml` | `1.1.0`, not tagged yet |
 | GHCR | nothing pullable yet |
 
-The 10 unreleased commits include the openFHIR 3.0.0 `$tofhir` migration, the
-Bundle viewer, and the duplicate-EHR fix. Cutting the next tag off `main` ships
-all of them **and** moves the registry, so expect to do the visibility flip
-above on that release.
-
-> `v1.0.0` implies a 1.x line while the chart files still say 0.1.x. Pick
-> whichever you actually mean (`v1.0.1` or `v1.1.0` continues it) and put the
-> same number in all three files — the mismatch above is what happens when they
-> drift.
+The next tag also moves the registry, so expect to do the visibility flip above on
+that release.
 
 ### Notes
 
@@ -350,15 +397,19 @@ app/
     main.ts               entry; imports the Shoelace theme BEFORE app css
     shell.ts              <eps-app> — sidebar nav + hash router
     views/                dashboard, patients, compositions, composition-form,
-                          settings, patient-header
+                          settings, patient-header, organisation-bar, region
     forms/                allergies, problems, devices, procedures, context
                           registry.ts — which templates have a form (see below)
     terminology/          the handleSearch seam + seed data
     openehr/              flat.ts, client.ts, medblocks.ts, webtemplate.ts,
-                          validation.ts — mandatory-field checking (see below)
+                          validation.ts — mandatory-field checking (see below),
+                          organisation.ts — the current one, sent with every call
     fhir/                 client.ts, patient.ts
     styles/               theme.css, views.css
   server/index.ts         the BFF
+  server/organisation.ts  the organisations, from the environment
+  server/cdr-dialect.ts   what Better does differently from EHRbase
+  server/region.ts        reads Unio's answer about a patient's compositions
   scripts/seed.ts         demo data
   tests/unit, tests/e2e
 tools/webtemplate-gen/    OPT XML → web template JSON (offline, Maven)
@@ -368,6 +419,11 @@ fixtures/                 committed web templates (both formats — see
 
 **The BFF is mandatory.** The stack configures no CORS anywhere, and the
 EHRbase service-account credential must never reach the browser.
+
+**Better is translated in the BFF**, so forms and views only know EHRbase's
+format. It differs in the media type for FLAT, in AQL parameters (pasted in
+unquoted), in the spelling of the web template, and in the FLAT keys of identifiers
+and of texts with an "other" input. `server/cdr-dialect.ts` has all of it.
 
 **Light DOM is mandatory.** Every component uses
 `createRenderRoot() { return this }`, because inside a Lit 3 shadow root
@@ -538,6 +594,10 @@ subject: {
 That is what makes `GET /ehr?subject_id=…&subject_namespace=fhir` resolve. EHRs
 created without it are orphans — valid, but unreachable from any patient.
 
+HAPI also writes the EHR id on the Patient. The BFF uses that one when no subject
+names the Patient: two Patients with the same BSN at one organisation share an EHR,
+and its subject can name only the first.
+
 ### Deleting a patient
 
 The delete button on a patient card (and in the patient header) removes the FHIR
@@ -555,6 +615,9 @@ removed rather than pretending a rollback happened:
   "bundles":      { "found": 1, "deleted": 1, "failed": [] },
   "patient":      { "deleted": true } }
 ```
+
+If another Patient at the organisation uses the same EHR, the compositions stay and
+the report says so in `sharedWith`. At other organisations nothing is touched.
 
 A partial failure is a `200` with a populated `failed[]`, not an error — read
 that array rather than treating a resolved call as total success.
@@ -600,8 +663,12 @@ found by probing it and both worked around in the BFF:
 - **Composition scope.** The form covers Allergies, Problems, Medical Devices
   and History of Procedures — the four sections this template actually has
   (`EPS Patient Summary` contains neither Medications nor Vital Signs).
-- **`|other` fields cannot bind.** `fromFlat` splits on `|`, so an element whose
-  path contains `|other` never matches. Affects two keys in Problems.
+- **Medblocks doesn't load fields bound to `…|id` or `…|other`.** `fromFlat` splits
+  on `|`, so they never match. `bindSuffixedFields` in `medblocks.ts` fills them after
+  the import: the UDI and distinct identifier of a device, and the stage and evidence
+  results of a problem.
+- **A deleted patient stays in the stack's patient index (Idem).** HAPI doesn't
+  report deletions to it.
 - **Terminology is a local seed list.** `LocalTerminologyProvider` is a stand-in
   behind a narrow `TerminologyProvider` seam; a Snowstorm or Ontoserver client
   replaces it without touching form code.

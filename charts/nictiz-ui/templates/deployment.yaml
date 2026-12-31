@@ -54,6 +54,15 @@ spec:
               value: {{ .Values.upstreams.ehrbaseBase | quote }}
             - name: FHIR_BASE
               value: {{ .Values.upstreams.fhirBase | quote }}
+            {{- with .Values.organisations }}
+            # Replaces EHRBASE_BASE and FHIR_BASE; the first is the default.
+            - name: ORGANISATIONS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- with .Values.upstreams.unioBase }}
+            - name: UNIO_BASE
+              value: {{ . | quote }}
+            {{- end }}
             - name: OPENFHIR_BASE
               value: {{ .Values.upstreams.openfhirBase | quote }}
             - name: HADES_BASE

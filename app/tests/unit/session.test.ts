@@ -197,3 +197,12 @@ describe('composer wiring (the freeze trap)', () => {
     expect(flat['eps/composer|name']).toBe('Demo User');
   });
 });
+
+describe('nowLocalIso', () => {
+  it('names the same moment, with the offset of the clock it was read from', async () => {
+    const { nowLocalIso } = await freshSession();
+    const value = nowLocalIso();
+    expect(value).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
+    expect(Math.abs(Date.parse(value) - Date.now())).toBeLessThan(2000);
+  });
+});

@@ -7,10 +7,14 @@
  * thing holding the client secret, and it gives the SPA a stable same-origin
  * base URL for both back ends.
  *
- * It fronts three servers:
- *   EHRbase 2.28  — compositions, EHRs, templates, AQL
+ * It fronts three kinds of server:
+ *   openEHR (CDR) — compositions, EHRs, templates, AQL: EHRbase, or Better
  *   HAPI FHIR R4  — Patient demographics, and the mapped Patient Summary Bundles
  *   openFHIR      — FHIR Connect mapping (openEHR composition -> FHIR Bundle)
+ *
+ * On a federated stack there are several organisations, each with its own CDR
+ * and its own patients in HAPI. Every request works for exactly one of them,
+ * named by the `X-Organisation` header — see `organisation.ts`.
  *
  * SECURITY: this process performs NO authentication of its own. Every request
  * runs as one shared service account (`nictiz-ui-svc`, client_credentials), so
@@ -27,23 +31,63 @@
 
 import express from 'express';
 import { readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import * as tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 
 import { callerIdentity, type HeaderBag } from './identity';
 import { createTokenManager } from './oidc';
 import { identifyBundleWithPatient, linkBundleToComposition } from './bundle-link';
-import { adoptedEhrStatus, interceptorEhrId } from './ehr-link';
+import { adoptedEhrStatus, ehrIdentifiers, interceptorEhr, namesAnotherPatient } from './ehr-link';
 import { bundleSummaries } from './bundle-summaries';
+import { organisationsFrom, selectOrganisation, type Organisation } from './organisation';
+import { REGION_AQL, bsnOf, regionFrom, unioBaseFrom, type Region } from './region';
+import {
+  BETTER_FLAT,
+  aqlParameters,
+  flatFromBetter,
+  flatToBetter,
+  impliedSuffixes,
+  normaliseWebTemplate,
+  type Flat,
+  type ImpliedSuffixes,
+} from './cdr-dialect';
 
 const here = dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: resolve(here, '../../.env') });
 
-const EHRBASE_BASE =
-  process.env.EHRBASE_BASE ?? 'http://localhost:8082/ehrbase/rest/openehr/v1';
-const FHIR_BASE = process.env.FHIR_BASE ?? 'http://localhost:8080/fhir';
+/** Who this EMR can work as; the first is the default. See `organisation.ts`. */
+const ORGANISATIONS = organisationsFrom(process.env);
+
+/** Unio, for a patient's compositions elsewhere. Empty without it. See `region.ts`. */
+const UNIO_BASE = unioBaseFrom(process.env, ORGANISATIONS);
+
+/**
+ * Extra certificate authorities for the CDRs, as a PEM file.
+ *
+ * Locally, EHRbase 2 and Better are only reachable through the stack's nginx,
+ * whose certificate is self-signed. Added to the default ones, never replacing
+ * the check. `setDefaultCACertificates` needs Node 22.19 or later.
+ */
+const CA_FILE =
+  process.env.OPENEHR_CA_FILE ||
+  ([UNIO_BASE, ...ORGANISATIONS.map((o) => o.cdr.baseUrl)].some((u) => u.startsWith('https://localhost'))
+    ? resolve(here, '../../../freshehr-open-health-stack/docker/nginx/certs/tls.crt')
+    : '');
+if (CA_FILE) {
+  if (existsSync(CA_FILE)) {
+    tls.setDefaultCACertificates([
+      ...tls.getCACertificates('default'),
+      readFileSync(CA_FILE, 'utf8'),
+    ]);
+  } else {
+    console.warn(`[bff] certificate not found: ${CA_FILE}. Set OPENEHR_CA_FILE to the stack's`);
+    console.warn('[bff] docker/nginx/certs/tls.crt, or CDRs on https://localhost stay unreachable.');
+  }
+}
+
 const OPENFHIR_BASE = process.env.OPENFHIR_BASE ?? 'http://localhost:8083';
 // Hades, the stack's FHIR terminology server (SNOMED CT / LOINC). Like
 // FHIR_BASE this includes the /fhir prefix — its whole API lives under it.
@@ -157,11 +201,6 @@ async function bearerFetch(url: string, init: RequestInit = {}): Promise<Respons
   return request(await tokens.getToken());
 }
 
-/** fetch against EHRbase as the service account. */
-async function ehrbaseFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  return bearerFetch(url, init);
-}
-
 const app = express();
 
 /**
@@ -238,7 +277,7 @@ app.use(express.text({ type: ['application/xml', 'text/xml'], limit: '10mb' }));
 
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', ORIGIN);
-  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, X-Organisation');
   res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
@@ -256,19 +295,68 @@ app.use((req, res, next) => {
 app.use(requireUpstreamAuth);
 
 /**
- * Single place where EHRbase URLs are built. Template ids contain spaces
- * (`EPS Patient Summary`), so encoding lives here and nowhere else.
+ * Resolves which organisation a request works for.
+ *
+ * An unknown id is refused, never answered for the default organisation: a tab
+ * left open on an organisation that no longer exists must not start showing,
+ * or storing, another one's data.
  */
-function ehrbaseUrl(path: string, query: Record<string, string> = {}): string {
-  const url = new URL(`${EHRBASE_BASE.replace(/\/$/, '')}/${path.replace(/^\//, '')}`);
+app.use('/api', (req, res, next) => {
+  const requested = req.get('x-organisation');
+  const organisation = selectOrganisation(ORGANISATIONS, requested);
+  if (!organisation) {
+    res.status(400).json({
+      error: 'Unknown organisation',
+      detail: `${requested} is not one of: ${ORGANISATIONS.map((o) => o.id).join(', ')}`,
+    });
+    return;
+  }
+  res.locals.organisation = organisation;
+  next();
+});
+
+const orgOf = (res: express.Response): Organisation => res.locals.organisation;
+
+function upstreamUrl(base: string, path: string, query: Record<string, string>): string {
+  const url = new URL(`${base.replace(/\/$/, '')}/${path.replace(/^\//, '')}`);
   for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
   return url.toString();
 }
 
-function fhirUrl(path: string, query: Record<string, string> = {}): string {
-  const url = new URL(`${FHIR_BASE.replace(/\/$/, '')}/${path.replace(/^\//, '')}`);
-  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
-  return url.toString();
+/**
+ * Single place where openEHR URLs are built. Template ids contain spaces
+ * (`EPS Patient Summary`), so encoding lives here and nowhere else.
+ */
+function openehrUrl(org: Organisation, path: string, query: Record<string, string> = {}): string {
+  return upstreamUrl(org.cdr.baseUrl, path, query);
+}
+
+function fhirUrl(org: Organisation, path: string, query: Record<string, string> = {}): string {
+  return upstreamUrl(org.fhirBase, path, query);
+}
+
+/**
+ * An error with its cause: `fetch` reports every network problem as "fetch
+ * failed", and keeps "self-signed certificate" or "connection refused" inside.
+ */
+function reasonOf(err: unknown): string {
+  const { message, cause } = err as Error & { cause?: { code?: string; message?: string } };
+  const why = cause?.code ?? cause?.message;
+  return why ? `${message} (${why})` : message;
+}
+
+/** The 502 for a CDR that cannot be reached, naming which one it is. */
+function openehrUnreachable(res: express.Response, err: unknown): void {
+  const { name, cdr } = orgOf(res);
+  // Stack down is the common case — say so plainly instead of a bare 500.
+  // A token-fetch failure surfaces here too, hence the second half of the hint.
+  res.status(502).json({
+    error: err instanceof TypeError ? `Cannot reach ${cdr.name}` : `Request to ${cdr.name} failed`,
+    detail: reasonOf(err),
+    hint:
+      `Is the stack up? Expected the openEHR server of ${name} at ${cdr.baseUrl} — ` +
+      `or is Keycloak unreachable at ${OIDC_TOKEN_URL}?`,
+  });
 }
 
 async function forward(
@@ -277,22 +365,14 @@ async function forward(
   init: RequestInit = {},
 ): Promise<void> {
   try {
-    const upstream = await ehrbaseFetch(url, init);
+    const upstream = await bearerFetch(url, init);
 
     const body = await upstream.text();
     res.status(upstream.status);
     res.type(upstream.headers.get('content-type') ?? 'application/json');
     res.send(body);
   } catch (err) {
-    // Stack down is the common case — say so plainly instead of a bare 500.
-    // A token-fetch failure surfaces here too, hence the second half of the hint.
-    res.status(502).json({
-      error: 'Cannot reach EHRbase',
-      detail: (err as Error).message,
-      hint:
-        `Is the stack up? Expected EHRbase at ${EHRBASE_BASE} — ` +
-        `or is Keycloak unreachable at ${OIDC_TOKEN_URL}?`,
-    });
+    openehrUnreachable(res, err);
   }
 }
 
@@ -326,7 +406,7 @@ async function forwardFhir(
     res.status(502).json({
       error: 'Cannot reach the FHIR server',
       detail: (err as Error).message,
-      hint: `Is the stack up? Expected HAPI FHIR at ${FHIR_BASE}`,
+      hint: `Is the stack up? Expected HAPI FHIR at ${orgOf(res).fhirBase}`,
     });
   }
 }
@@ -375,15 +455,21 @@ async function forwardOpenFhir(
   }
 }
 
-// --- EHRbase helpers --------------------------------------------------------
+// --- openEHR helpers --------------------------------------------------------
 
-async function ehrbase(path: string, query: Record<string, string> = {}, init: RequestInit = {}) {
-  return ehrbaseFetch(ehrbaseUrl(path, query), init);
+async function openehr(
+  org: Organisation,
+  path: string,
+  query: Record<string, string> = {},
+  init: RequestInit = {},
+) {
+  return bearerFetch(openehrUrl(org, path, query), init);
 }
 
-async function listTemplateIds(): Promise<string[]> {
-  const upstream = await ehrbase('definition/template/adl1.4');
-  if (!upstream.ok) return [];
+/** Throws when the CDR doesn't answer properly: "no templates" is another answer. */
+async function listTemplateIds(org: Organisation, signal?: AbortSignal): Promise<string[]> {
+  const upstream = await openehr(org, 'definition/template/adl1.4', {}, { signal });
+  if (!upstream.ok) throw new Error(`${org.cdr.name} answered HTTP ${upstream.status}`);
   const templates = await upstream.json();
   return Array.isArray(templates)
     ? templates.map((t: any) => t.template_id ?? t.templateId).filter(Boolean)
@@ -394,18 +480,21 @@ async function listTemplateIds(): Promise<string[]> {
  * Runs an AQL query with bound parameters.
  *
  * Parameterised rather than interpolated: an ehrId reaching AQL as a raw string
- * is an injection seam, and EHRbase's `query_parameters` is the supported way
- * to close it. (The PoC interpolated and stripped quotes by hand.)
+ * is an injection seam. `aqlParameters` covers the server that interpolates
+ * parameters itself.
  */
 async function aql(
+  org: Organisation,
   q: string,
-  parameters: Record<string, unknown> = {},
+  parameters: Record<string, string> = {},
 ): Promise<{ rows: unknown[][] }> {
-  const upstream = await ehrbase('query/aql', {}, {
+  const upstream = await openehr(org, 'query/aql', {}, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(
-      Object.keys(parameters).length ? { q, query_parameters: parameters } : { q },
+      Object.keys(parameters).length
+        ? { q, query_parameters: aqlParameters(org.cdr.dialect, parameters) }
+        : { q },
     ),
   });
   if (!upstream.ok) {
@@ -415,12 +504,127 @@ async function aql(
 }
 
 /** One AQL count, or 0 when the query fails — used only for dashboard tiles. */
-async function countOf(q: string): Promise<number> {
+async function countOf(org: Organisation, q: string): Promise<number> {
   try {
-    const result = await aql(q);
+    const result = await aql(org, q);
     return Number(result.rows?.[0]?.[0] ?? 0);
   } catch {
     return 0;
+  }
+}
+
+/**
+ * Per organisation and template. Emptied when a template is uploaded here, and
+ * short-lived because one can also be uploaded past this process.
+ */
+const suffixCache = new Map<string, { until: number; loading: Promise<ImpliedSuffixes> }>();
+const SUFFIX_CACHE_MS = 60_000;
+
+/**
+ * How Better's FLAT keys for a template differ from EHRbase's.
+ *
+ * A failure is thrown, not worked around: without this a stored composition
+ * would open with fields missing, and the next save would remove them.
+ */
+function betterSuffixes(org: Organisation, templateId: string): Promise<ImpliedSuffixes> {
+  const key = `${org.id}\n${templateId}`;
+  const cached = suffixCache.get(key);
+  if (cached && cached.until > Date.now()) return cached.loading;
+
+  const loading = (async () => {
+    const upstream = await openehr(
+      org,
+      `definition/template/adl1.4/${encodeURIComponent(templateId)}`,
+      {},
+      { headers: { Accept: 'application/openehr.wt+json' } },
+    );
+    if (!upstream.ok) {
+      throw new Error(`Web template of ${templateId}: ${org.cdr.name} answered HTTP ${upstream.status}`);
+    }
+    return impliedSuffixes(normaliseWebTemplate(await upstream.json()));
+  })();
+  suffixCache.set(key, { until: Date.now() + SUFFIX_CACHE_MS, loading });
+  loading.catch(() => suffixCache.delete(key));
+  return loading;
+}
+
+/** Answers with Better's response, its FLAT body translated to EHRbase's keys. */
+async function sendBetterFlat(
+  res: express.Response,
+  upstream: Response,
+  suffixes: ImpliedSuffixes,
+): Promise<void> {
+  const body = await upstream.text();
+  res.status(upstream.status);
+  if (!upstream.ok || !body) {
+    res.type('application/json').send(body);
+    return;
+  }
+  res.json(flatFromBetter(JSON.parse(body) as Flat, suffixes));
+}
+
+/** Creates or updates a composition from a FLAT body, in the CDR's own dialect. */
+async function writeFlat(
+  res: express.Response,
+  path: string,
+  templateId: string,
+  init: { method: 'POST' | 'PUT'; headers?: Record<string, string>; flat: Flat },
+): Promise<void> {
+  const org = orgOf(res);
+
+  if (org.cdr.dialect !== 'better') {
+    return forward(res, openehrUrl(org, path, { format: 'FLAT', templateId }), {
+      method: init.method,
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation',
+        ...init.headers,
+      },
+      body: JSON.stringify(init.flat),
+    });
+  }
+
+  try {
+    const suffixes = await betterSuffixes(org, templateId);
+    const upstream = await openehr(org, path, {}, {
+      method: init.method,
+      headers: {
+        'Content-Type': BETTER_FLAT,
+        Accept: BETTER_FLAT,
+        Prefer: 'return=representation',
+        ...init.headers,
+      },
+      body: JSON.stringify(flatToBetter(init.flat, suffixes, templateId)),
+    });
+    await sendBetterFlat(res, upstream, suffixes);
+  } catch (err) {
+    openehrUnreachable(res, err);
+  }
+}
+
+/** Reads a composition as FLAT, in the CDR's own dialect. */
+async function readFlat(res: express.Response, path: string): Promise<void> {
+  const org = orgOf(res);
+  if (org.cdr.dialect !== 'better') {
+    return forward(res, openehrUrl(org, path, { format: 'FLAT' }));
+  }
+
+  try {
+    // Better's FLAT body doesn't say which template it is of, and the keys can't
+    // be translated without it. The canonical form does.
+    const [upstream, canonical] = await Promise.all([
+      openehr(org, path, {}, { headers: { Accept: BETTER_FLAT } }),
+      openehr(org, path),
+    ]);
+    if (!upstream.ok) return await sendBetterFlat(res, upstream, new Map());
+
+    const templateId = canonical.ok
+      ? (await canonical.json())?.archetype_details?.template_id?.value
+      : undefined;
+    if (!templateId) throw new Error('The composition names no template');
+    await sendBetterFlat(res, upstream, await betterSuffixes(org, templateId));
+  } catch (err) {
+    openehrUnreachable(res, err);
   }
 }
 
@@ -447,25 +651,56 @@ app.get('/api/me', (req, res) => {
   });
 });
 
+/**
+ * The organisations the switcher offers. No addresses: the browser never talks
+ * to these servers.
+ */
+app.get('/api/organisations', (_req, res) =>
+  res.json({
+    default: ORGANISATIONS[0].id,
+    organisations: ORGANISATIONS.map(({ id, name, community, cdr }) => ({
+      id,
+      name,
+      community,
+      cdr: cdr.name,
+    })),
+    /** Whether a patient's compositions at other organisations can be looked up. */
+    region: Boolean(UNIO_BASE),
+  }),
+);
+
 // --- health & stats ---------------------------------------------------------
+
+/** Long enough for a busy CDR, short enough that one that hangs doesn't block the page. */
+const HEALTH_TIMEOUT_MS = 5000;
 
 /** Reachability of every back end plus the template list. */
 app.get('/api/health', async (_req, res) => {
+  const org = orgOf(res);
   const health: Record<string, unknown> = {};
 
-  try {
-    const templates = await listTemplateIds();
-    health.ehrbase = 'up';
-    health.templates = templates;
-  } catch (err) {
-    health.ehrbase = 'down';
-    health.templates = [];
-    health.ehrbaseDetail = (err as Error).message;
-  }
+  const cdrs = await Promise.all(
+    ORGANISATIONS.map(async (o) => {
+      try {
+        const templates = await listTemplateIds(o, AbortSignal.timeout(HEALTH_TIMEOUT_MS));
+        return { id: o.id, openehr: 'up', templates, detail: undefined };
+      } catch (err) {
+        return { id: o.id, openehr: 'down', templates: [], detail: reasonOf(err) };
+      }
+    }),
+  );
+  const own = cdrs.find((c) => c.id === org.id)!;
+  health.openehr = own.openehr;
+  health.templates = own.templates;
+  if (own.detail) health.openehrDetail = own.detail;
+  health.organisations = cdrs.map(({ id, openehr }) => ({ id, openehr }));
 
+  // A count of patients rather than /metadata, which HAPI also answers for a
+  // tenant that doesn't exist.
   try {
-    const upstream = await fetch(fhirUrl('metadata', { _summary: 'true' }), {
+    const upstream = await fetch(fhirUrl(org, 'Patient', { _summary: 'count' }), {
       headers: { Accept: 'application/fhir+json' },
+      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
     });
     health.fhir = upstream.ok ? 'up' : `error ${upstream.status}`;
   } catch (err) {
@@ -509,8 +744,8 @@ app.get('/api/health', async (_req, res) => {
     health.hadesDetail = (err as Error).message;
   }
 
-  health.ehrbaseBase = EHRBASE_BASE;
-  health.fhirBase = FHIR_BASE;
+  health.openehrBase = org.cdr.baseUrl;
+  health.fhirBase = org.fhirBase;
   health.openfhirBase = OPENFHIR_BASE;
   health.hadesBase = HADES_BASE;
   res.json(health);
@@ -518,16 +753,17 @@ app.get('/api/health', async (_req, res) => {
 
 /** Counts for the Dashboard and Settings tiles. */
 app.get('/api/stats', async (_req, res) => {
-  const templates = await listTemplateIds().catch(() => [] as string[]);
+  const org = orgOf(res);
+  const templates = await listTemplateIds(org).catch(() => [] as string[]);
 
   const [ehrs, compositions] = await Promise.all([
-    countOf('SELECT COUNT(e/ehr_id/value) FROM EHR e'),
-    countOf('SELECT COUNT(c/uid/value) FROM EHR e CONTAINS COMPOSITION c'),
+    countOf(org, 'SELECT COUNT(e/ehr_id/value) FROM EHR e'),
+    countOf(org, 'SELECT COUNT(c/uid/value) FROM EHR e CONTAINS COMPOSITION c'),
   ]);
 
   let patients = 0;
   try {
-    const upstream = await fetch(fhirUrl('Patient', { _summary: 'count' }), {
+    const upstream = await fetch(fhirUrl(org, 'Patient', { _summary: 'count' }), {
       // no-cache: HAPI caches _summary=count, so the tile lags creates/deletes.
       headers: { Accept: 'application/fhir+json', 'Cache-Control': 'no-cache' },
     });
@@ -543,9 +779,9 @@ app.get('/api/stats', async (_req, res) => {
 
 app.get('/api/templates', async (_req, res) => {
   try {
-    res.json({ templates: await listTemplateIds() });
+    res.json({ templates: await listTemplateIds(orgOf(res)) });
   } catch (err) {
-    res.status(502).json({ error: 'Could not list templates', detail: (err as Error).message });
+    res.status(502).json({ error: 'Could not list templates', detail: reasonOf(err) });
   }
 });
 
@@ -559,11 +795,22 @@ app.get('/api/templates', async (_req, res) => {
  * fixture's 15 — the 6 extra are pure RM housekeeping and no clinical field
  * differs.
  */
-app.get('/api/templates/:id/webtemplate', (req, res) =>
-  forward(res, ehrbaseUrl(`definition/template/adl1.4/${encodeURIComponent(req.params.id)}`), {
-    headers: { Accept: 'application/openehr.wt+json' },
-  }),
-);
+app.get('/api/templates/:id/webtemplate', async (req, res) => {
+  const org = orgOf(res);
+  const url = openehrUrl(org, `definition/template/adl1.4/${encodeURIComponent(req.params.id)}`);
+  const init = { headers: { Accept: 'application/openehr.wt+json' } };
+  if (org.cdr.dialect !== 'better') return forward(res, url, init);
+
+  try {
+    const upstream = await bearerFetch(url, init);
+    if (!upstream.ok) {
+      return res.status(upstream.status).type('application/json').send(await upstream.text());
+    }
+    res.json(normaliseWebTemplate(await upstream.json()));
+  } catch (err) {
+    openehrUnreachable(res, err);
+  }
+});
 
 /**
  * Uploads an OPT. The body is XML, kept verbatim — see express.text() above.
@@ -573,13 +820,14 @@ app.get('/api/templates/:id/webtemplate', (req, res) =>
  * request with 406 Not Acceptable before it ever looks at the body. Success and
  * error bodies alike come back as XML.
  */
-app.post('/api/templates', (req, res) =>
-  forward(res, ehrbaseUrl('definition/template/adl1.4'), {
+app.post('/api/templates', (req, res) => {
+  res.on('finish', () => suffixCache.clear());
+  return forward(res, openehrUrl(orgOf(res), 'definition/template/adl1.4'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/xml', Accept: 'application/xml' },
     body: typeof req.body === 'string' ? req.body : String(req.body ?? ''),
-  }),
-);
+  });
+});
 
 // --- patients (FHIR) --------------------------------------------------------
 
@@ -592,61 +840,200 @@ app.get('/api/patients', (req, res) => {
   if (req.query.name) query.name = String(req.query.name);
   if (req.query.identifier) query.identifier = String(req.query.identifier);
   if (req.query.birthdate) query.birthdate = String(req.query.birthdate);
-  return forwardFhir(res, fhirUrl('Patient', query));
+  return forwardFhir(res, fhirUrl(orgOf(res), 'Patient', query));
 });
 
 app.get('/api/patients/:id', (req, res) =>
-  forwardFhir(res, fhirUrl(`Patient/${encodeURIComponent(req.params.id)}`)),
+  forwardFhir(res, fhirUrl(orgOf(res), `Patient/${encodeURIComponent(req.params.id)}`)),
 );
 
+/** Reads a Patient, or says why not. `patient` is null unless it is there. */
+async function readPatient(
+  org: Organisation,
+  patientId: string,
+): Promise<{ status: number; patient: unknown; detail?: string }> {
+  const upstream = await fetch(fhirUrl(org, `Patient/${encodeURIComponent(patientId)}`), {
+    headers: { Accept: 'application/fhir+json' },
+  });
+  if (upstream.ok) return { status: 200, patient: await upstream.json() };
+  return {
+    // 410 is a deleted patient: gone, like one that never was.
+    status: upstream.status === 410 ? 404 : upstream.status,
+    patient: null,
+    detail: (await upstream.text()).slice(0, 500),
+  };
+}
+
 /**
- * Resolves a patient's EHR by the subject reference stamped at EHR-creation
- * time. Shared by the read route below and by patient deletion, so the two can
- * never disagree about which EHR belongs to whom.
+ * A patient's EHR in the organisation's CDR. Shared by the read route below and
+ * by patient deletion, so the two can never disagree about which EHR belongs to
+ * whom.
  *
- * A 404 from EHRbase is a legitimate answer, not a failure — the patient has no
- * EHR yet — and is reported here as `{status: 404, ehrId: null}` rather than
- * thrown. Anything else upstream is passed back with its status so each caller
- * can decide whether it is fatal.
+ * The subject reference in the CDR comes first. Older versions of this app gave
+ * a Patient an EHR of its own next to the one HAPI made; the subject names the
+ * one that was written to, the id on the Patient the other, empty one.
+ *
+ * The id HAPI put on the Patient is the fallback, for a second Patient with the
+ * same BSN: they share an EHR, and its subject can name only the first.
+ *
+ * No EHR is a legitimate answer, not a failure, and is reported as
+ * `{status: 404, ehrId: null}`. Anything else upstream is passed back with its
+ * status so each caller can decide whether it is fatal.
  */
 async function ehrIdForPatient(
+  org: Organisation,
   patientId: string,
-): Promise<{ status: number; ehrId: string | null; ehr?: unknown; detail?: string }> {
-  const upstream = await ehrbase('ehr', {
+  patient: unknown,
+): Promise<{ status: number; ehrId: string | null; detail?: string }> {
+  const upstream = await openehr(org, 'ehr', {
     subject_id: patientId,
     subject_namespace: FHIR_NAMESPACE,
   });
 
-  if (upstream.status === 404) return { status: 404, ehrId: null };
-  if (!upstream.ok) {
+  if (!upstream.ok && upstream.status !== 404) {
     return { status: upstream.status, ehrId: null, detail: (await upstream.text()).slice(0, 500) };
   }
 
-  const body = await upstream.json();
-  return { status: 200, ehrId: body?.ehr_id?.value ?? null, ehr: body };
+  const bySubject = upstream.ok ? (await upstream.json())?.ehr_id?.value : null;
+  const ehrId = bySubject ?? interceptorEhr(patient, org.cdr.id)?.ehrId ?? null;
+  return { status: ehrId ? 200 : 404, ehrId };
 }
 
 /**
  * The EHR belonging to a FHIR patient.
  *
- * EHRbase answers 404 when nothing matches, which is a legitimate answer — a
- * patient with no EHR yet — so it is translated into a 404 body the SPA can
- * branch on rather than surfaced as an error.
+ * Two different 404s, told apart by `code`: a patient without an EHR yet, for
+ * whom the SPA offers to create one, and a patient this organisation doesn't
+ * have, for whom it must not.
  */
 app.get('/api/patients/:id/ehr', async (req, res) => {
+  const org = orgOf(res);
+  const patientId = req.params.id;
   try {
-    const found = await ehrIdForPatient(req.params.id);
+    // HAPI being down leaves the lookup in the CDR, which needs only the id.
+    const read = await readPatient(org, patientId).catch((err) => ({
+      status: 502,
+      patient: null,
+      detail: reasonOf(err),
+    }));
+    if (read.status === 404) {
+      return res.status(404).json({
+        error: `${org.name} has no such patient`,
+        code: 'no-patient',
+        patientId,
+      });
+    }
 
+    const found = await ehrIdForPatient(org, patientId, read.patient);
+    if (found.status === 404 && read.status !== 200) {
+      // The EHR id may be on the Patient that couldn't be read. "No EHR" would
+      // have the SPA offer to create a second one.
+      return res.status(502).json({ error: 'FHIR server unreachable', detail: read.detail });
+    }
     if (found.status === 404) {
-      return res.status(404).json({ error: 'No EHR for this patient', patientId: req.params.id });
+      return res.status(404).json({ error: 'No EHR for this patient', code: 'no-ehr', patientId });
     }
     if (found.status !== 200) {
       return res.status(found.status).json({ error: 'EHR lookup failed', detail: found.detail });
     }
 
-    res.json({ ehrId: found.ehrId, ehr: found.ehr });
+    res.json({ ehrId: found.ehrId });
   } catch (err) {
-    res.status(502).json({ error: 'Cannot reach EHRbase', detail: (err as Error).message });
+    openehrUnreachable(res, err);
+  }
+});
+
+// --- the region -------------------------------------------------------------
+
+/** Longer than the 15 s after which Unio itself stops waiting for the CDRs. */
+const UNIO_TIMEOUT_MS = 20_000;
+
+/** Unio said no, or nothing. Its message is meant for the user. */
+class RegionError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly detail?: string,
+  ) {
+    super(message);
+  }
+}
+
+function sendRegionError(res: express.Response, err: unknown): void {
+  if (err instanceof RegionError) {
+    res.status(err.status).json({ error: err.message, detail: err.detail });
+    return;
+  }
+  res.status(502).json({ error: 'Could not reach Unio', detail: reasonOf(err) });
+}
+
+/** What every organisation has of a patient, or null when they have no BSN to ask with. */
+async function regionOf(org: Organisation, patientId: string): Promise<Region | null> {
+  if (!UNIO_BASE) throw new RegionError(404, 'This stack has no Unio');
+
+  const read = await readPatient(org, patientId);
+  if (read.status === 404) throw new RegionError(404, `${org.name} has no such patient`);
+  if (read.status !== 200) throw new RegionError(502, 'Patient lookup failed', read.detail);
+
+  const bsn = bsnOf(read.patient);
+  if (!bsn) return null;
+
+  const upstream = await bearerFetch(`${UNIO_BASE}/query/aql`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      // One silent CDR shouldn't hide what the others have; the answer names it.
+      'openEHR-federation-completeness': 'partial',
+    },
+    body: JSON.stringify({ q: REGION_AQL, query_parameters: { bsn } }),
+    signal: AbortSignal.timeout(UNIO_TIMEOUT_MS),
+  });
+  if (!upstream.ok) {
+    const body = await upstream.text();
+    throw new RegionError(502, `Unio answered HTTP ${upstream.status}`, body.slice(0, 500));
+  }
+  return regionFrom(await upstream.json(), ORGANISATIONS);
+}
+
+/** A patient's compositions at every organisation. */
+app.get('/api/patients/:id/region', async (req, res) => {
+  try {
+    const region = await regionOf(orgOf(res), req.params.id);
+    res.json(region ?? { sources: [], compositions: [], noBsn: true });
+  } catch (err) {
+    sendRegionError(res, err);
+  }
+});
+
+/**
+ * One of those compositions, in canonical JSON, read through Unio.
+ *
+ * Looked up in the patient's own list first. The address in the browser holds
+ * nothing but ids, and one that isn't this patient's must not be shown as theirs.
+ */
+app.get('/api/patients/:id/region/:uid', async (req, res) => {
+  try {
+    const region = await regionOf(orgOf(res), req.params.id);
+    const found = region?.compositions.find((c) => c.uid === req.params.uid);
+    if (!found) {
+      throw new RegionError(
+        404,
+        'This patient has no such composition in the region',
+        'It may have been changed or deleted since, or its organisation is not answering.',
+      );
+    }
+
+    const upstream = await bearerFetch(
+      `${UNIO_BASE}/ehr/${encodeURIComponent(found.ehrId)}/composition/${encodeURIComponent(found.uid)}`,
+      { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(UNIO_TIMEOUT_MS) },
+    );
+    if (!upstream.ok) {
+      const body = await upstream.text();
+      throw new RegionError(502, `Unio answered HTTP ${upstream.status}`, body.slice(0, 500));
+    }
+    res.json({ ...found, composition: await upstream.json() });
+  } catch (err) {
+    sendRegionError(res, err);
   }
 });
 
@@ -693,12 +1080,16 @@ function ehrStatusFor(fhirPatientId?: string) {
  * external_ref one, PUT it back under optimistic locking. Failure is returned
  * as data rather than thrown so the route can name the patient AND the EHR the
  * caller must reconcile by hand.
+ *
+ * An EHR that already names another Patient is left as it is, and that counts
+ * as linked: see `namesAnotherPatient`.
  */
 async function linkEhrToPatient(
+  org: Organisation,
   ehrId: string,
   patientId: string,
 ): Promise<{ ok: true } | { ok: false; detail: string }> {
-  const current = await ehrbase(`ehr/${encodeURIComponent(ehrId)}/ehr_status`);
+  const current = await openehr(org, `ehr/${encodeURIComponent(ehrId)}/ehr_status`);
   if (!current.ok) {
     return {
       ok: false,
@@ -706,12 +1097,15 @@ async function linkEhrToPatient(
     };
   }
 
-  const adopted = adoptedEhrStatus(await current.json(), ehrStatusFor(patientId).subject as Record<string, unknown>);
+  const status = await current.json();
+  if (namesAnotherPatient(status, patientId, FHIR_NAMESPACE)) return { ok: true };
+
+  const adopted = adoptedEhrStatus(status, ehrStatusFor(patientId).subject as Record<string, unknown>);
   if (!adopted) {
     return { ok: false, detail: 'EHR_STATUS carries no uid — cannot PUT under optimistic locking' };
   }
 
-  const put = await ehrbase(`ehr/${encodeURIComponent(ehrId)}/ehr_status`, {}, {
+  const put = await openehr(org, `ehr/${encodeURIComponent(ehrId)}/ehr_status`, {}, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'If-Match': adopted.versionUid },
     body: JSON.stringify(adopted.body),
@@ -735,7 +1129,7 @@ async function linkEhrToPatient(
  * UI-written and openFHIR-written compositions landing in different records —
  * measured live before this handler adopted the interceptor's EHR instead.
  * Adoption means stamping the external_ref onto its EHR_STATUS so the
- * subject_id lookup this BFF uses everywhere else resolves it.
+ * subject_id lookup, the first thing `ehrIdForPatient` tries, resolves it.
  *
  * A stack WITHOUT the interceptor leaves no identifier, and the old behaviour
  * — provision the EHR here — remains as the fallback.
@@ -745,8 +1139,9 @@ async function linkEhrToPatient(
  * a silent partial success is not.
  */
 app.post('/api/patients', async (req, res) => {
+  const org = orgOf(res);
   try {
-    const created = await fetch(fhirUrl('Patient'), {
+    const created = await fetch(fhirUrl(org, 'Patient'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/fhir+json', Accept: 'application/fhir+json' },
       body: JSON.stringify(req.body),
@@ -768,16 +1163,29 @@ app.post('/api/patients', async (req, res) => {
     // The interceptor mutates the Patient before its transaction commits, so
     // the identifier is normally in the POST response already; one re-read
     // covers a HAPI that answers with the pre-hook version of the resource.
-    let ehrId = interceptorEhrId(patient);
-    if (!ehrId) {
-      const reread = await fetch(fhirUrl(`Patient/${encodeURIComponent(patientId)}`), {
-        headers: { Accept: 'application/fhir+json' },
+    let stored: unknown = patient;
+    if (!interceptorEhr(stored, org.cdr.id)) {
+      const reread = await readPatient(org, patientId);
+      if (reread.patient) stored = reread.patient;
+    }
+    const ehrId = interceptorEhr(stored, org.cdr.id)?.ehrId;
+
+    // HAPI created the EHR somewhere else: this organisation's FHIR base and CDR
+    // don't belong together. Creating another EHR would hide that, and split the
+    // patient's record over two CDRs.
+    const elsewhere = ehrIdentifiers(stored).map((e) => e.cdrId ?? 'local');
+    if (!ehrId && elsewhere.length) {
+      return res.status(502).json({
+        error: 'Patient created, but its EHR is in another CDR',
+        patientId,
+        detail:
+          `Expected ${org.cdr.id} for ${org.name}, but HAPI used ${elsewhere.join(', ')}. ` +
+          'Check which FHIR base and CDR this organisation is configured with.',
       });
-      if (reread.ok) ehrId = interceptorEhrId(await reread.json());
     }
 
     if (ehrId) {
-      const linked = await linkEhrToPatient(ehrId, patientId);
+      const linked = await linkEhrToPatient(org, ehrId, patientId);
       if (!linked.ok) {
         return res.status(502).json({
           error: 'Patient created but linking its EHR failed',
@@ -789,7 +1197,7 @@ app.post('/api/patients', async (req, res) => {
       return res.status(201).json({ patientId, ehrId, patient });
     }
 
-    const ehrRes = await ehrbase('ehr', {}, {
+    const ehrRes = await openehr(org, 'ehr', {}, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
       body: JSON.stringify(ehrStatusFor(patientId)),
@@ -806,7 +1214,7 @@ app.post('/api/patients', async (req, res) => {
     const ehr = await ehrRes.json();
     res.status(201).json({ patientId, ehrId: ehr?.ehr_id?.value ?? null, patient });
   } catch (err) {
-    res.status(502).json({ error: 'Patient creation failed', detail: (err as Error).message });
+    res.status(502).json({ error: 'Patient creation failed', detail: reasonOf(err) });
   }
 });
 
@@ -817,9 +1225,10 @@ app.post('/api/patients', async (req, res) => {
  * idempotent: run it after a delete and it simply comes back empty. That is
  * what makes calling the delete route twice safe rather than an error path.
  */
-async function compositionUidsFor(ehrId: string | null): Promise<string[]> {
+async function compositionUidsFor(org: Organisation, ehrId: string | null): Promise<string[]> {
   if (!ehrId) return [];
   const result = await aql(
+    org,
     'SELECT c/uid/value FROM EHR e[ehr_id/value=$ehrId] CONTAINS COMPOSITION c',
     { ehrId },
   );
@@ -841,9 +1250,9 @@ async function compositionUidsFor(ehrId: string | null): Promise<string[]> {
  * header the delete under-reports what it removed, and the deletion preview
  * offers to remove Bundles that are already gone.
  */
-async function countBundlesFor(patientId: string): Promise<number> {
+async function countBundlesFor(org: Organisation, patientId: string): Promise<number> {
   const upstream = await fetch(
-    fhirUrl('Bundle', { identifier: patientId, _summary: 'count' }),
+    fhirUrl(org, 'Bundle', { identifier: patientId, _summary: 'count' }),
     { headers: { Accept: 'application/fhir+json', 'Cache-Control': 'no-cache' } },
   );
   if (!upstream.ok) return 0;
@@ -862,9 +1271,9 @@ async function countBundlesFor(patientId: string): Promise<number> {
  * ids, which is also why the list route below reuses this one fetch instead of
  * adding a second shape of the same query.
  */
-async function searchBundlesFor(patientId: string): Promise<unknown> {
+async function searchBundlesFor(org: Organisation, patientId: string): Promise<unknown> {
   const upstream = await fetch(
-    fhirUrl('Bundle', { identifier: patientId, _count: '200' }),
+    fhirUrl(org, 'Bundle', { identifier: patientId, _count: '200' }),
     { headers: { Accept: 'application/fhir+json', 'Cache-Control': 'no-cache' } },
   );
   if (!upstream.ok) return {};
@@ -877,8 +1286,8 @@ async function searchBundlesFor(patientId: string): Promise<unknown> {
  * Ids rather than a conditional delete: see the delete route for why the
  * advertised `conditionalDelete: multiple` cannot be relied on here.
  */
-async function bundleIdsFor(patientId: string): Promise<string[]> {
-  const body: any = await searchBundlesFor(patientId);
+async function bundleIdsFor(org: Organisation, patientId: string): Promise<string[]> {
+  const body: any = await searchBundlesFor(org, patientId);
   return (body?.entry ?? [])
     .map((e: any) => e?.resource?.id)
     .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0);
@@ -894,12 +1303,56 @@ async function bundleIdsFor(patientId: string): Promise<string[]> {
  */
 app.get('/api/patients/:id/bundles', async (req, res) => {
   try {
-    const body = await searchBundlesFor(req.params.id);
+    const body = await searchBundlesFor(orgOf(res), req.params.id);
     res.json({ patientId: req.params.id, bundles: bundleSummaries(body ?? {}) });
   } catch (err) {
-    res.status(502).json({ error: 'Could not list stored Bundles', detail: (err as Error).message });
+    res.status(502).json({ error: 'Could not list stored Bundles', detail: reasonOf(err) });
   }
 });
+
+/**
+ * The compositions that go when this patient does, and whether another Patient
+ * keeps them.
+ *
+ * The same BSN registered twice gives two Patients one EHR. Deleting one of
+ * them must not empty the record of the other, so its compositions then stay.
+ */
+async function compositionsToDelete(
+  org: Organisation,
+  patientId: string,
+  patient: unknown,
+): Promise<{ ehrId: string | null; uids: string[]; sharedWith: string[] }> {
+  const found = await ehrIdForPatient(org, patientId, patient);
+  // Going on without its answer would delete the patient and strand their record.
+  if (found.status !== 200 && found.status !== 404) {
+    throw new Error(`EHR lookup failed (HTTP ${found.status}): ${found.detail ?? ''}`);
+  }
+  const { ehrId } = found;
+
+  const sharedWith = ehrId ? await otherPatientsWithEhr(org, patientId, ehrId) : [];
+  const uids = sharedWith.length ? [] : await compositionUidsFor(org, ehrId);
+  return { ehrId, uids, sharedWith };
+}
+
+/** Throws when HAPI can't say: deleting on a guess could empty someone's record. */
+async function otherPatientsWithEhr(
+  org: Organisation,
+  patientId: string,
+  ehrId: string,
+): Promise<string[]> {
+  const upstream = await fetch(
+    // Without a system: there are two spellings of it, see `ehr-link.ts`.
+    fhirUrl(org, 'Patient', { identifier: ehrId, _count: '50' }),
+    { headers: { Accept: 'application/fhir+json', 'Cache-Control': 'no-cache' } },
+  );
+  if (!upstream.ok) {
+    throw new Error(`Could not check who else has EHR ${ehrId} (HTTP ${upstream.status})`);
+  }
+  const body: any = await upstream.json();
+  return (body?.entry ?? [])
+    .map((e: any) => e?.resource?.id)
+    .filter((id: unknown): id is string => typeof id === 'string' && id !== patientId);
+}
 
 /**
  * What deleting this patient would remove.
@@ -910,18 +1363,24 @@ app.get('/api/patients/:id/bundles', async (req, res) => {
  * would be worse than one that said nothing.
  */
 app.get('/api/patients/:id/deletion-preview', async (req, res) => {
+  const org = orgOf(res);
   try {
-    const found = await ehrIdForPatient(req.params.id);
-    const ehrId = found.status === 200 ? found.ehrId : null;
+    const { status, patient, detail } = await readPatient(org, req.params.id);
+    // A deleted patient is still answered for: what is left of them, if anything.
+    if (status !== 200 && status !== 404) {
+      return res.status(status).json({ error: 'Patient lookup failed', detail });
+    }
+    const { ehrId, uids, sharedWith } = await compositionsToDelete(org, req.params.id, patient);
 
     res.json({
       patientId: req.params.id,
       ehrId,
-      compositions: (await compositionUidsFor(ehrId)).length,
-      bundles: await countBundlesFor(req.params.id),
+      compositions: uids.length,
+      sharedWith,
+      bundles: await countBundlesFor(org, req.params.id),
     });
   } catch (err) {
-    res.status(502).json({ error: 'Could not read patient footprint', detail: (err as Error).message });
+    res.status(502).json({ error: 'Could not read patient footprint', detail: reasonOf(err) });
   }
 });
 
@@ -945,11 +1404,14 @@ app.get('/api/patients/:id/deletion-preview', async (req, res) => {
  * logical: a deleted version is appended and the history is retained.
  */
 app.delete('/api/patients/:id', async (req, res) => {
+  const org = orgOf(res);
   const patientId = req.params.id;
 
   const report = {
     patientId,
     ehrId: null as string | null,
+    /** Other Patients with the same EHR. If any, its compositions were kept. */
+    sharedWith: [] as string[],
     compositions: { found: 0, deleted: 0, failed: [] as unknown[] },
     bundles: { found: 0, deleted: 0, failed: [] as unknown[] },
     patient: { deleted: false },
@@ -959,27 +1421,28 @@ app.delete('/api/patients/:id', async (req, res) => {
     // Nothing is touched before this read. A patient who is not there is a
     // clean 404, not a half-run delete — which is what makes calling this
     // endpoint twice safe.
-    const existing = await fetch(fhirUrl(`Patient/${encodeURIComponent(patientId)}`), {
-      headers: { Accept: 'application/fhir+json' },
-    });
-    if (existing.status === 404 || existing.status === 410) {
+    const existing = await readPatient(org, patientId);
+    if (existing.status === 404) {
       return res.status(404).json({ error: 'No such patient', patientId });
     }
-    if (!existing.ok) {
+    if (existing.status !== 200) {
       return res.status(existing.status).json({
         error: 'Patient lookup failed',
-        detail: (await existing.text()).slice(0, 500),
+        detail: existing.detail,
       });
     }
 
-    const found = await ehrIdForPatient(patientId);
-    const ehrId = found.status === 200 ? found.ehrId : null;
-    const compositionUids = await compositionUidsFor(ehrId);
+    const {
+      ehrId,
+      uids: compositionUids,
+      sharedWith,
+    } = await compositionsToDelete(org, patientId, existing.patient);
     // Read once and reused for both `found` and the delete loop, so the report
     // can never claim to have found a different number than it acted on.
-    const bundleIds = await bundleIdsFor(patientId);
+    const bundleIds = await bundleIdsFor(org, patientId);
 
     report.ehrId = ehrId;
+    report.sharedWith = sharedWith;
     report.compositions.found = compositionUids.length;
     report.bundles.found = bundleIds.length;
 
@@ -991,7 +1454,8 @@ app.delete('/api/patients/:id', async (req, res) => {
         // The FULL versioned uid, unsplit. It is the `preceding_version_uid`
         // the CDR requires here — unlike the PUT handler above, which splits it
         // because there the versioned half travels in `If-Match` instead.
-        const upstream = await ehrbase(
+        const upstream = await openehr(
+          org,
           `ehr/${encodeURIComponent(ehrId as string)}/composition/${encodeURIComponent(uid)}`,
           {},
           { method: 'DELETE' },
@@ -1025,7 +1489,7 @@ app.delete('/api/patients/:id', async (req, res) => {
     //    get: one Bundle HAPI refuses is named, and the rest still go.
     for (const bundleId of bundleIds) {
       try {
-        const upstream = await fetch(fhirUrl(`Bundle/${encodeURIComponent(bundleId)}`), {
+        const upstream = await fetch(fhirUrl(org, `Bundle/${encodeURIComponent(bundleId)}`), {
           method: 'DELETE',
           headers: { Accept: 'application/fhir+json' },
         });
@@ -1049,7 +1513,7 @@ app.delete('/api/patients/:id', async (req, res) => {
     //    Bundles carry no Patient resource and no subject — so referential
     //    integrity should not block, but a 409 is surfaced verbatim rather than
     //    escalated: `$expunge` is destructive and is the operator's call.
-    const deleted = await fetch(fhirUrl(`Patient/${encodeURIComponent(patientId)}`), {
+    const deleted = await fetch(fhirUrl(org, `Patient/${encodeURIComponent(patientId)}`), {
       method: 'DELETE',
       headers: { Accept: 'application/fhir+json' },
     });
@@ -1069,7 +1533,7 @@ app.delete('/api/patients/:id', async (req, res) => {
         'attempted automatically.',
     });
   } catch (err) {
-    res.status(502).json({ ...report, error: 'Patient deletion failed', detail: (err as Error).message });
+    res.status(502).json({ ...report, error: 'Patient deletion failed', detail: reasonOf(err) });
   }
 });
 
@@ -1077,7 +1541,7 @@ app.delete('/api/patients/:id', async (req, res) => {
 
 /** Creates a bare EHR, optionally linked to a patient. */
 app.post('/api/ehr', (req, res) =>
-  forward(res, ehrbaseUrl('ehr'), {
+  forward(res, openehrUrl(orgOf(res), 'ehr'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
     body: JSON.stringify(ehrStatusFor(req.body?.patientId)),
@@ -1095,6 +1559,7 @@ app.post('/api/ehr', (req, res) =>
 app.get('/api/ehr/:ehrId/compositions', async (req, res) => {
   try {
     const result = await aql(
+      orgOf(res),
       `SELECT c/uid/value, c/name/value, c/context/start_time/value, ` +
         `c/archetype_details/template_id/value ` +
         `FROM EHR e[ehr_id/value=$ehrId] CONTAINS COMPOSITION c ` +
@@ -1125,7 +1590,7 @@ app.get('/api/ehr/:ehrId/compositions', async (req, res) => {
       })),
     });
   } catch (err) {
-    res.status(502).json({ error: 'Could not list compositions', detail: (err as Error).message });
+    res.status(502).json({ error: 'Could not list compositions', detail: reasonOf(err) });
   }
 });
 
@@ -1143,18 +1608,10 @@ app.post('/api/ehr/:ehrId/composition', (req, res) => {
     });
   }
 
-  return forward(
-    res,
-    ehrbaseUrl(`ehr/${encodeURIComponent(req.params.ehrId)}/composition`, {
-      format: 'FLAT',
-      templateId,
-    }),
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-      body: JSON.stringify(req.body),
-    },
-  );
+  return writeFlat(res, `ehr/${encodeURIComponent(req.params.ehrId)}/composition`, templateId, {
+    method: 'POST',
+    flat: req.body,
+  });
 });
 
 /**
@@ -1197,33 +1654,20 @@ app.put('/api/ehr/:ehrId/composition/:uid', (req, res) => {
   const versionedUid = req.params.uid;
   const objectId = versionedUid.split('::')[0];
 
-  return forward(
+  return writeFlat(
     res,
-    ehrbaseUrl(`ehr/${encodeURIComponent(req.params.ehrId)}/composition/${encodeURIComponent(objectId)}`, {
-      format: 'FLAT',
-      templateId,
-    }),
-    {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'If-Match': versionedUid,
-        Prefer: 'return=representation',
-      },
-      body: JSON.stringify(req.body),
-    },
+    `ehr/${encodeURIComponent(req.params.ehrId)}/composition/${encodeURIComponent(objectId)}`,
+    templateId,
+    { method: 'PUT', headers: { 'If-Match': versionedUid }, flat: req.body },
   );
 });
 
 app.get('/api/ehr/:ehrId/composition/:uid', (req, res) => {
   const canonical = String(req.query.format ?? '').toLowerCase() === 'canonical';
-  return forward(
-    res,
-    ehrbaseUrl(
-      `ehr/${encodeURIComponent(req.params.ehrId)}/composition/${encodeURIComponent(req.params.uid)}`,
-      canonical ? {} : { format: 'FLAT' },
-    ),
-  );
+  const path =
+    `ehr/${encodeURIComponent(req.params.ehrId)}/composition/` +
+    encodeURIComponent(req.params.uid);
+  return canonical ? forward(res, openehrUrl(orgOf(res), path)) : readFlat(res, path);
 });
 
 // --- openFHIR mapping -------------------------------------------------------
@@ -1348,7 +1792,7 @@ app.post('/api/fhir/Bundle', (req, res) => {
   if (patientId) bundle = identifyBundleWithPatient(bundle, patientId);
   if (compositionUid) bundle = linkBundleToComposition(bundle, compositionUid);
 
-  return forwardFhir(res, fhirUrl('Bundle'), {
+  return forwardFhir(res, fhirUrl(orgOf(res), 'Bundle'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/fhir+json', Prefer: 'return=representation' },
     body: JSON.stringify(bundle),
@@ -1356,7 +1800,7 @@ app.post('/api/fhir/Bundle', (req, res) => {
 });
 
 app.get('/api/fhir/Bundle/:id', (req, res) =>
-  forwardFhir(res, fhirUrl(`Bundle/${encodeURIComponent(req.params.id)}`)),
+  forwardFhir(res, fhirUrl(orgOf(res), `Bundle/${encodeURIComponent(req.params.id)}`)),
 );
 
 /** The golden FLAT fixture — the seeding source and the test baseline. */
@@ -1428,8 +1872,9 @@ if (STATIC_DIR) {
 
 app.listen(PORT, () => {
   console.log(`[bff] listening on http://localhost:${PORT}`);
-  console.log(`[bff] EHRbase -> ${EHRBASE_BASE}`);
-  console.log(`[bff] FHIR    -> ${FHIR_BASE}`);
+  for (const { name, cdr, fhirBase } of ORGANISATIONS) {
+    console.log(`[bff] ${name}: ${cdr.name} -> ${cdr.baseUrl}, FHIR -> ${fhirBase}`);
+  }
   console.log(`[bff] openFHIR-> ${OPENFHIR_BASE}`);
   console.log(`[bff] OIDC    -> ${OIDC_TOKEN_URL} (client ${OIDC_CLIENT_ID})`);
   if (STATIC_DIR) console.log(`[bff] SPA     -> ${resolve(STATIC_DIR)}`);

@@ -98,11 +98,15 @@ export function logout(): void {
  * "Now", in the seconds-precision form openEHR expects for DV_DATE_TIME.
  *
  * Local time deliberately, not UTC: this stamps when the user sat down to
- * record, and `toISOString()` would shift that by the timezone offset — a
- * composition recorded at 09:00 in Amsterdam filed as 07:00.
+ * record, and 09:00 in Amsterdam should read as 09:00. With the offset, because
+ * a time without one is filled in by whoever stores it: Better takes it as UTC,
+ * which would move the same 09:00 to 11:00.
  */
 export function nowLocalIso(): string {
   const now = new Date();
-  const offsetMs = now.getTimezoneOffset() * 60_000;
-  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 19);
+  const offset = -now.getTimezoneOffset();
+  const local = new Date(now.getTime() + offset * 60_000).toISOString().slice(0, 19);
+  const two = (n: number) => String(n).padStart(2, '0');
+  const hours = Math.floor(Math.abs(offset) / 60);
+  return `${local}${offset < 0 ? '-' : '+'}${two(hours)}:${two(Math.abs(offset) % 60)}`;
 }

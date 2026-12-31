@@ -118,10 +118,13 @@ export async function importComposition(
   flat: Record<string, unknown>,
 ): Promise<ImportReport> {
   form.import(ensureRepeatableOccurrences(flat, Object.keys(form.repeatables ?? {})));
+  bindSuffixedFields(form);
 
   // Medblocks binds asynchronously across several Lit 1 update cycles; reading
   // before it settles under-reports what bound.
   await new Promise((r) => setTimeout(r, IMPORT_SETTLE_MS));
+  // Again, for the occurrences a repeatable has added since.
+  bindSuffixedFields(form);
 
   const previous = form.serializeDeferredData;
   form.serializeDeferredData = false;
@@ -133,6 +136,33 @@ export async function importComposition(
     bound: Object.keys(bound).length,
     deferred: Object.keys(form.deferredData ?? {}).length,
   };
+}
+
+/**
+ * Hands stored values to fields whose own path has a suffix, such as
+ * `…/unique_device_identifier_udi|id`.
+ *
+ * Medblocks groups `x|id` under `x` when it imports, so a field bound to `x|id`
+ * finds nothing and stays empty, and the value is deferred. That is worse than a
+ * field that looks empty: deferred values are written after the fields on
+ * export, so a correction typed there was replaced by the old value, silently.
+ */
+function bindSuffixedFields(form: MbForm): void {
+  const deferred: Record<string, unknown> = { ...(form.deferredData ?? {}) };
+  let changed = false;
+
+  for (const [path, element] of Object.entries(form.mbElements ?? {})) {
+    const [group, suffix] = path.split('|');
+    const values = deferred[group];
+    if (!suffix || !values || typeof values !== 'object' || !(suffix in values)) continue;
+
+    const { [suffix]: value, ...rest } = values as Record<string, unknown>;
+    (element as { data?: unknown }).data = value;
+    if (Object.keys(rest).length) deferred[group] = rest;
+    else delete deferred[group];
+    changed = true;
+  }
+  if (changed) form.deferredData = deferred;
 }
 
 /**
@@ -148,9 +178,8 @@ export async function importComposition(
  * and need `|code` + `|terminology`; `composer` is PARTY_PROXY and needs
  * `|name`. Medblocks serialises the ctx object verbatim, so the CDR rejects it.
  *
- * `export(false)` excludes deferred data: passthrough keys are not the form's
- * to submit, and including them re-posts whatever the last import happened to
- * carry.
+ * The export includes deferred data (`false` only skips validation): stored
+ * values that no field shows are sent back, so an edit doesn't remove them.
  *
  * Finally `ensureDeviceStatus()` stamps the fixed `status` = Current onto every
  * occupied device entry — the form renders no control for it (see

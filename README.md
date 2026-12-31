@@ -2,7 +2,9 @@
 
 A small clinical workspace over openEHR: a FHIR patient list, a per-patient
 composition browser grouped by template, a hand-written Medblocks form for the
-**EPS Patient Summary** template, and a technical/settings view.
+**EPS Patient Summary** template, the FHIR patient summary openFHIR maps each
+saved composition to, a region view of a patient's compositions at every
+organisation, and a technical/settings view.
 
 Built on the decision reached in a dedicated evaluation: **Medblocks UI with
 hand-written forms** ("Track B").
@@ -11,9 +13,9 @@ hand-written forms** ("Track B").
 
 ## Running it
 
-Needs Node 20+ and the local stack (EHRbase on `:8082`, HAPI FHIR on `:8080`,
-Keycloak on `:8081` — the BFF fetches its EHRbase tokens there, as the
-`nictiz-ui-svc` client).
+Needs Node 22.19 or later and the local stack (EHRbase on `:8082`, HAPI FHIR on
+`:8080`, openFHIR on `:8083`, Keycloak on `:8081` — the BFF fetches its EHRbase
+and openFHIR tokens there, as the `nictiz-ui-svc` client).
 
 ```bash
 cp .env.example .env          # defaults match the local stack
@@ -36,6 +38,7 @@ Then open http://localhost:5173.
 | `npm test` | Unit tests — no backend needed |
 | `npm run test:e2e` | Browser tests — needs the stack up and seeded |
 | `npm run build` | Typecheck and production build |
+| `npm run stack:verify` | The one-command gate: unit tests, stack preflight, register, dev server, seed, full browser suite |
 
 ### Working as more than one organisation
 
@@ -75,8 +78,9 @@ organisation can take that long to show up. A patient without a BSN can't be fou
 
 EHRbase 2 and Better have no port on the host, so locally the BFF calls them
 through the stack's nginx. It trusts that certificate through `OPENEHR_CA_FILE`,
-which defaults to the one in `../freshehr-open-health-stack` and needs Node 22.19
-or later. Restart the BFF after the stack renews its certificate.
+which defaults to the one in `../freshehr-open-health-stack` (adding it to Node's
+trust store is what needs 22.19). Restart the BFF after the stack renews its
+certificate.
 
 ---
 
@@ -120,7 +124,7 @@ Demo patients created by `npm run seed` are fictional. They carry the FHIR tag
 ## Deploying to Hetzner
 
 The app runs **alongside** the
-[`freshehr-open-health-stack`](https://github.com/freshehrteam/Open-health-stack)
+[`freshehr-open-health-stack`](https://github.com/freshehr/Open-health-stack)
 deployment (the "stack repo" referenced throughout this README): the same
 k3s cluster on hcloud, the same `health-stack` namespace, its own Helm release.
 
@@ -485,7 +489,9 @@ The authoring rules, all of which fail silently:
    territory otherwise silently defaults to **`IN`** (India).
 5. Bind object-valued props with `.prop=${…}`; as attributes they are
    `JSON.parse`d and throw.
-6. Never put `|attr` mid-path (`fromFlat` splits on `|`). On a leaf it is fine.
+6. Never put `|attr` mid-path (`fromFlat` splits on `|`). On a leaf it exports,
+   but a stored value does not load: fields bound to `…|id` or `…|other` are
+   filled after the import by `bindSuffixedFields` in `src/openehr/medblocks.ts`.
 7. `mb-text-select` takes slotted `<mb-option>` children, **not** an `options`
    array — an array renders an empty dropdown.
 8. Terminology results must **omit `text`**, or `mb-search` stores a plain

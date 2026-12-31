@@ -7,7 +7,7 @@
  * openfhir.protected); the BFF authenticates as the `nictiz-ui-svc`
  * service account. Zero dependencies on purpose — Node 22's native fetch is
  * enough, and a new npm dependency would have to survive the image build's
- * devDependencies pruning (see the Dockerfile note in the README).
+ * devDependencies pruning (see the runtime-stage note in the Dockerfile).
  *
  * One instance per process. Tokens are cached until shortly before expiry and
  * refreshed on demand; concurrent callers share a single in-flight request so

@@ -5,9 +5,44 @@ session-mode oauth2-proxy that provides the browser login, plus a registration
 Job that installs this app's OIDC clients into the stack's Keycloak realm.
 
 Deploys **alongside** the `health-stack` release from
-`freshehr-open-health-stack`, into the same namespace, as a separate release.
-The stack repo stays agnostic of this app: everything nictiz-ui needs in the
-realm, this chart registers itself.
+[`freshehr-open-health-stack`](https://github.com/freshehr/Open-health-stack)
+(the "stack repo"): the same k3s cluster on hcloud, the same namespace, a
+separate release. The two version and deploy independently. What couples them
+is the shared Keycloak realm, and everything nictiz-ui needs in it, this chart
+registers itself, so the stack repo stays agnostic of this app.
+
+## Topology
+
+```
+                    hcloud load balancer
+                             │
+                    ingress-nginx (k3s)
+                             │
+      ┌──────────────────────┴───────────────────────┐
+      │                                              │
+  health.<domain>                          nictiz-demo.<domain>
+  /fhir /openfhir → Bearer (oauth2-proxy)  /  (SPA + /api) → Keycloak login
+  /ehrbase → EHRbase validates natively    /oauth2/* (the login flow itself)
+  /auth    → Keycloak (public)                       │
+      │                                              │
+  hapi · ehrbase · openfhir  ◄── in-cluster ──  nictiz-ui (SPA + BFF)
+```
+
+Two hostnames, because each serves a different **kind of caller**. The
+health-stack host exposes the raw back-end APIs to *machines*: Bearer JWTs from
+the realm's service-account clients, validated by the stack's Bearer-only
+oauth2-proxy. `nictiz-demo` serves *humans*: a session-mode oauth2-proxy owns
+the browser login for this host. Both flows live in one realm (one set of
+users, one place to rotate secrets), and each host runs the proxy mode its
+callers need.
+
+Neither gate applies to the BFF's own calls, nor to the openFHIR interceptor's:
+they go over in-cluster Service DNS, and edge auth covers only what arrives
+through the ingress.
+
+> Scripting against either host needs a Bearer token from the realm:
+> `make token` in the stack repo, or the `client_credentials` flow with
+> `terraform output -raw kc_api_client_secret`.
 
 ## Why one pod
 
@@ -26,10 +61,26 @@ cross-origin problem the BFF exists to remove, in exchange for nothing.
 | Realm | `freshehr`, with its `USER` realm role and the `openfhir.map` client scope — the stack's realm import provides all of these (a pre-native-OAuth stack realm lacks the scope; the Job then warns and skips it) |
 | Cluster | ingress-nginx + cert-manager, installed by the stack's Terraform |
 | DNS | `ingress.host` resolving to the hcloud load balancer IP |
+| Image | `ghcr.io/freshehrteam/nictiz-ui`, pullable anonymously (or with `imagePullSecrets`) |
 
 Same-namespace is not cosmetic: the BFF resolves `ehrbase`, `hapi`, `openfhir`
 and `keycloak` by bare Service name, and the Job reads the admin credentials
 from a namespace-local Secret.
+
+### One-time setup
+
+**DNS.** Point an A record for `ingress.host` at the load balancer:
+
+```bash
+terraform -chdir=<stack>/terraform/envs/hetzner output load_balancer_ipv4
+```
+
+**The image package.** A `v*` tag (or a manual run of the `build-image`
+workflow) publishes the image with the workflow's own `GITHUB_TOKEN`, no repo
+secrets. GHCR creates a new package **private**: after the first push, make
+`nictiz-ui` public at github.com/orgs/freshehrteam/packages (Package settings →
+Change visibility). Until then the workflow stays green and the pods sit in
+`ImagePullBackOff`.
 
 ## How registration works
 
@@ -77,16 +128,44 @@ helm upgrade --install nictiz-ui . \
   -f values-hetzner.yaml
 ```
 
-The tag lives in `values-hetzner.yaml` (`image.tag`); cutting a new one is the
-chain in [Releasing a new version to
-Hetzner](../../README.md#releasing-a-new-version-to-hetzner).
+`values-hetzner.yaml` carries the host, the tag and the organisations, so no
+`--set` flags are needed. The tag is `image.tag`; cutting a new one is the chain
+in [Releasing](../../docs/releasing.md).
 
 > ⚠ Image tags are **unprefixed**: the build workflow strips the `v` from git
-> tags, so git tag `v0.3.0` publishes Docker tag `0.3.0`. Passing
-> `image.tag=v0.3.0` ends in `ErrImagePull`.
+> tags, so git tag `v1.2.0` publishes Docker tag `1.2.0`. Passing
+> `image.tag=v1.2.0` ends in `ErrImagePull`.
 
-No out-of-band Secret creation and no manual Keycloak work: the chart
-generates its secrets and the Job registers the clients.
+`organisations` in `values-hetzner.yaml` needs a stack release with Idem,
+EHRbase 2 and Better. For a stack without them, set it to `[]`: the app then
+uses the one CDR and FHIR address under `upstreams`.
+
+## Verify
+
+```bash
+kubectl rollout status deploy/nictiz-ui -n health-stack
+
+curl -s -o /dev/null -w '%{http_code}\n' https://nictiz-demo.<domain>/            # 302 → /oauth2/start
+TOKEN=$(cd <stack>/docker && make -s token)   # or any api-client client_credentials token
+curl -H "Authorization: Bearer $TOKEN" https://nictiz-demo.<domain>/api/health     # 200
+```
+
+`/api/health` reports whether the BFF can reach EHRbase and HAPI: the check that
+this release and the stack release are actually wired together.
+
+In the browser, log in as `demo`. The password:
+
+```bash
+kubectl get secret nictiz-ui-demo-user -n health-stack -o jsonpath='{.data.password}' | base64 -d
+```
+
+An empty CDR has no template, so the form has nothing to render. From the stack
+repo, `make template` uploads the OPTs (the stack ships the EPS set, which is
+what this app has a form for) and `make bootstrap` makes openFHIR re-scan its
+mappings. On a CDR that is not fresh, check that a saved composition maps to a
+Bundle with more than one entry: openFHIR keys mappers by archetype globally,
+so leftover IPS mappers collide with the EPS ones and `tofhir` answers 200 with
+an empty Bundle.
 
 ## Values worth knowing
 
@@ -126,19 +205,19 @@ which surfaces as opaque JSON-parse errors in the app, not as a login screen.
 
 ## How the auth layers fit
 
-| Layer | Does what |
-|---|---|
-| ingress-nginx `auth-url` → oauth2-proxy | Redirects anonymous browsers into the Keycloak login; verifies the session on every request |
-| `auth-response-headers` | Copies the verified `X-Auth-Request-User`/`-Email`/`-Preferred-Username` onto the proxied request |
-| BFF `REQUIRE_AUTH` | Rejects requests carrying no proxy identity |
-| BFF → EHRbase | `client_credentials` Bearer token as `nictiz-ui-svc` (EHRbase runs `SECURITY_AUTHTYPE=OAUTH`) |
-| BFF → openFHIR | Same `nictiz-ui-svc` token with `scope=openfhir.map` + `tenant: freshehr` claim (the engine runs `openfhir.protected` with per-API scopes; `/status` health probe stays permitAll) |
-| NetworkPolicy | Only ingress-nginx may connect to the BFF and proxy pods |
+| Layer | Does what | Fails how |
+|---|---|---|
+| ingress-nginx `auth-url` → oauth2-proxy | Redirects anonymous browsers into the Keycloak login; verifies the session on every request | 302 to the login, before the BFF is reached |
+| `auth-response-headers` | Copies the verified `X-Auth-Request-User`/`-Email`/`-Preferred-Username` onto the proxied request | |
+| BFF `REQUIRE_AUTH` | Rejects requests carrying no proxy identity | 401: a direct pod hit cannot bypass the gate |
+| BFF → EHRbase | `client_credentials` Bearer token as `nictiz-ui-svc` (EHRbase runs `SECURITY_AUTHTYPE=OAUTH`) | 502 with a Keycloak hint when no token can be fetched |
+| BFF → openFHIR | Same `nictiz-ui-svc` token with `scope=openfhir.map` + `tenant: freshehr` claim (the engine runs `openfhir.protected` with per-API scopes; `/status` health probe stays permitAll) | Same 502 |
+| NetworkPolicy | Only ingress-nginx may connect to the BFF and proxy pods | Lateral in-cluster access is refused |
 
 Layered because the BFF *trusts* the identity its proxy asserts — inherent to
 forward-auth. `REQUIRE_AUTH` alone would still believe a forged header from
 inside the cluster; the NetworkPolicy is what makes "came through the ingress"
-true rather than assumed.
+true rather than assumed. k3s enforces NetworkPolicy out of the box.
 
 Two Ingress objects publish the same host: the main one carries the `auth-url`
 gate; a second, ungated one exposes only `/oauth2/*` (the login flow cannot
@@ -148,7 +227,8 @@ the annotations map must not be able to drop the access control by accident.
 
 Per-user identity is **done**: oauth2-proxy forwards who logged in, `/api/me`
 returns them, and every composition's `composer` is the actual person at the
-keyboard.
+keyboard. Per-user *authorisation* and an audit trail are not: every realm
+account has the same full access.
 
 `/healthz` is served outside the guard: kubelet probes hit the pod directly and
 are unaffected by edge auth. Externally the path IS edge-gated — an uptime

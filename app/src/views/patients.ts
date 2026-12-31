@@ -333,7 +333,8 @@ export class EpsPatients extends LitElement {
    * The surviving EHR shell is deliberately NOT mentioned: it is an artefact of
    * this CDR refusing `DELETE /ehr/{id}`, it holds nothing once the
    * compositions are gone, and naming it here would trade a clear decision for
-   * a technical caveat the reader cannot act on. It is documented in the README.
+   * a technical caveat the reader cannot act on. It is documented in
+   * docs/data-model.md.
    */
   private deleteBody(): string {
     if (!this.preview) {

@@ -61,7 +61,7 @@ cross-origin problem the BFF exists to remove, in exchange for nothing.
 | Realm | `freshehr`, with its `USER` realm role and the `openfhir.map` client scope — the stack's realm import provides all of these (a pre-native-OAuth stack realm lacks the scope; the Job then warns and skips it) |
 | Cluster | ingress-nginx + cert-manager, installed by the stack's Terraform |
 | DNS | `ingress.host` resolving to the hcloud load balancer IP |
-| Image | `ghcr.io/freshehrteam/nictiz-ui`, pullable anonymously (or with `imagePullSecrets`) |
+| Image | `ghcr.io/freshehr/nictiz-ui`, pullable anonymously (or with `imagePullSecrets`) |
 
 Same-namespace is not cosmetic: the BFF resolves `ehrbase`, `hapi`, `openfhir`
 and `keycloak` by bare Service name, and the Job reads the admin credentials
@@ -78,7 +78,7 @@ terraform -chdir=<stack>/terraform/envs/hetzner output load_balancer_ipv4
 **The image package.** A `v*` tag (or a manual run of the `build-image`
 workflow) publishes the image with the workflow's own `GITHUB_TOKEN`, no repo
 secrets. GHCR creates a new package **private**: after the first push, make
-`nictiz-ui` public at github.com/orgs/freshehrteam/packages (Package settings →
+`nictiz-ui` public at github.com/orgs/freshehr/packages (Package settings →
 Change visibility). Until then the workflow stays green and the pods sit in
 `ImagePullBackOff`.
 

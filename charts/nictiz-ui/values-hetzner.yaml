@@ -14,7 +14,7 @@
 # Pin an immutable tag in production. CI publishes both a semver and a sha tag —
 # `latest` would mean a rolling restart silently changes which build is serving.
 image:
-  repository: ghcr.io/freshehrteam/nictiz-ui
+  repository: ghcr.io/freshehr/nictiz-ui
   tag: "1.1.0"
   pullPolicy: IfNotPresent
 

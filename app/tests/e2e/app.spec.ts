@@ -78,6 +78,37 @@ test.describe('shell and navigation', () => {
     expect(Number(await patients.textContent())).toBeGreaterThan(0);
   });
 
+  // Stubbed, so it needs no back end. In a browser rather than in the unit suite
+  // because happy-dom attaches Lit's event listeners to the wrong elements.
+  test('Refresh on the dashboard reloads the counts and the connection status', async ({ page }) => {
+    let openehr = 'down';
+    let patients = 1;
+    await page.route('**/api/health', (route) =>
+      route.fulfill({
+        json: { openehr, fhir: 'up', openfhir: 'up', hades: 'up', templates: [] },
+      }),
+    );
+    await page.route('**/api/stats', (route) =>
+      route.fulfill({ json: { patients, ehrs: 0, compositions: 0, templates: 0 } }),
+    );
+
+    await page.goto('/#/dashboard');
+    const pill = page.locator('eps-dashboard .pill').first();
+    const sidebar = page.locator('.sidebar-foot .conn').first();
+    const count = page.locator('eps-dashboard .tile .value').first();
+    await expect(pill).toContainText('down');
+    await expect(sidebar).toContainText('down');
+    await expect(count).toHaveText('1');
+
+    openehr = 'up';
+    patients = 2;
+    await page.getByTestId('dashboard-refresh').click();
+
+    await expect(count).toHaveText('2');
+    await expect(pill).toContainText('up');
+    await expect(sidebar).toContainText('up');
+  });
+
   test('routes are addressable and survive a reload', async ({ page }) => {
     await page.goto('/#/settings');
     await expect(page.locator('h2', { hasText: 'Settings' })).toBeVisible();

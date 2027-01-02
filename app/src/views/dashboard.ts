@@ -37,6 +37,12 @@ export class EpsDashboard extends LitElement {
     }
   }
 
+  /** The counts are loaded here; the connection status is the shell's to reload. */
+  private onRefresh(): void {
+    this.dispatchEvent(new CustomEvent('health-refresh'));
+    void this.refresh();
+  }
+
   render() {
     const openehrUp = this.health?.openehr === 'up';
     const fhirUp = this.health?.fhir === 'up';
@@ -62,7 +68,7 @@ export class EpsDashboard extends LitElement {
         <div class="card">
           <div class="card-head">
             <h3>Connections</h3>
-            <button class="btn" @click=${this.refresh} data-testid="dashboard-refresh">Refresh</button>
+            <button class="btn" @click=${this.onRefresh} data-testid="dashboard-refresh">Refresh</button>
           </div>
           <div class="card-body">
             <div class="template-row">

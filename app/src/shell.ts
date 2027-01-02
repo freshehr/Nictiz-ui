@@ -541,7 +541,11 @@ export class EpsApp extends LitElement {
         return html`<eps-settings class="view" .health=${this.health}></eps-settings>`;
 
       default:
-        return html`<eps-dashboard class="view" .health=${this.health}></eps-dashboard>`;
+        return html`<eps-dashboard
+          class="view"
+          .health=${this.health}
+          @health-refresh=${this.refreshHealth}
+        ></eps-dashboard>`;
     }
   }
 }
